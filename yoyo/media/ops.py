@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -116,36 +117,50 @@ def extract_frames(
 
     if mode in ("all", "first"):
         fp = out_dir / f"{safe_base}-first.png"
+        fp.unlink(missing_ok=True)
         ss = max(0.0, float(first_offset_sec))
         _run_ffmpeg(["-ss", f"{ss:.3f}", "-i", input_path, "-frames:v", "1", str(fp)])
-        if fp.is_file():
+        if fp.is_file() and fp.stat().st_size > 0:
             first_path = str(fp)
 
     if mode in ("all", "last"):
         lp = out_dir / f"{safe_base}-last.png"
+        lp.unlink(missing_ok=True)
         seek = max(0.0, duration - max(0.01, float(last_offset_sec))) if duration > 0 else 0.0
         try:
             _run_ffmpeg(["-ss", f"{seek:.3f}", "-i", input_path, "-frames:v", "1", str(lp)])
-        except Exception:
-            _run_ffmpeg(["-sseof", "-0.1", "-i", input_path, "-frames:v", "1", str(lp)])
-        if lp.is_file():
+        except Exception as exc:
+            if "未找到 ffmpeg" in str(exc):
+                raise
+        if not lp.is_file() or lp.stat().st_size == 0:
+            eof_seek = max(0.1, float(last_offset_sec))
+            for fallback_eof in (eof_seek, 0.5):
+                try:
+                    _run_ffmpeg(["-sseof", f"-{fallback_eof:.3f}", "-i", input_path, "-frames:v", "1", str(lp)])
+                except Exception as exc:
+                    if "未找到 ffmpeg" in str(exc):
+                        raise
+                    continue
+                if lp.is_file() and lp.stat().st_size > 0:
+                    break
+        if lp.is_file() and lp.stat().st_size > 0:
             last_path = str(lp)
 
     if mode in ("all", "grid"):
         gp = out_dir / f"{safe_base}-grid.png"
+        gp.unlink(missing_ok=True)
         cols, rows = max(1, grid_cols), max(1, grid_rows)
-        if grid_auto and duration > 0:
-            if duration >= 12:
-                cols, rows = 4, 4
-            elif duration >= 8:
-                cols, rows = 4, 3
-            elif duration >= 5:
-                cols, rows = 3, 3
+        if grid_auto:
+            count = max(1, min(36, round(duration))) if duration > 0 else 6
+            cols = min(6, math.ceil(math.sqrt(count)))
+            rows = max(1, math.ceil(count / cols))
         total = cols * rows
-        fps = max(0.1, total / max(duration, 0.5))
-        vf = f"fps={fps:.4f},scale=360:-2,tile={cols}x{rows}"
+        fps = total / max(duration, 0.05) if duration > 0 else 1.0
+        vf = f"fps={fps:.4f},scale='min(480,iw)':-2,tile={cols}x{rows}:nb_frames=0"
         _run_ffmpeg(["-i", input_path, "-vf", vf, "-frames:v", "1", str(gp)])
-        if gp.is_file():
+        if not gp.is_file() or gp.stat().st_size == 0:
+            _run_ffmpeg(["-i", input_path, "-vf", "scale='min(480,iw)':-2", "-frames:v", "1", str(gp)])
+        if gp.is_file() and gp.stat().st_size > 0:
             grid_path = str(gp)
 
     return {"firstPath": first_path, "lastPath": last_path, "gridPath": grid_path}

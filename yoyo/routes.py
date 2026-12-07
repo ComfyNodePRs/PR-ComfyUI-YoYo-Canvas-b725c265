@@ -7,15 +7,15 @@ import json
 import logging
 import mimetypes
 import os
+import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from aiohttp import web
 
 from .actions import ACTIONS, ValidationError, ensure_actions_registered
-from .agent.canvas_agent import register_agent_routes
-from .blobs import read_blob_bytes
+from .blobs import atomic_write_text, object_path_for, read_blob_meta
 from .bridge.admin import ensure_tunnel_running_on_boot, register_bridge_admin_routes
 from .bridge.endpoints import start_bridge_site
 from .config import CANVAS_DIST_DIR, get_data_dir
@@ -48,34 +48,50 @@ STATIC_TYPES = {
 }
 
 
+_NODE_ENGINES_LOCK = threading.RLock()
+
+
 def _node_engines_path() -> Path:
     return get_data_dir() / "node-engines.json"
 
 
 def load_node_engines() -> dict[str, str]:
-    p = _node_engines_path()
-    if not p.is_file():
+    with _NODE_ENGINES_LOCK:
+        p = _node_engines_path()
+        if not p.is_file():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {k: v for k, v in raw.items() if v in ("muse", "workflow")}
+        except Exception:
+            pass
         return {}
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {k: v for k, v in raw.items() if v in ("muse", "workflow")}
-    except Exception:
-        pass
-    return {}
 
 
 def save_node_engines(mapping: dict[str, str]) -> None:
-    p = _node_engines_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(mapping, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _NODE_ENGINES_LOCK:
+        p = _node_engines_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(p, json.dumps(mapping, indent=2, ensure_ascii=False))
 
 
 async def handle_healthz(_request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "app": "yoyo-comfy-canvas"})
 
 
+def _check_same_origin(request: web.Request) -> web.Response | None:
+    origin = request.headers.get("origin")
+    if origin and request.host:
+        parsed = urlparse(origin)
+        if parsed.netloc and parsed.netloc.lower() != request.host.lower():
+            return web.json_response({"error": "cross_origin_forbidden"}, status=403)
+    return None
+
+
 async def handle_actions(request: web.Request) -> web.Response:
+    if err := _check_same_origin(request):
+        return err
     try:
         body = await request.json()
     except Exception:
@@ -101,24 +117,37 @@ async def handle_actions(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=500)
 
 
-async def handle_blobs(request: web.Request) -> web.Response:
+async def handle_blobs(request: web.Request) -> web.StreamResponse:
     raw_key = request.match_info.get("key", "")
     key = "/".join(unquote(seg) for seg in raw_key.split("/"))
+
+    def _lookup() -> tuple[Path, str] | None:
+        meta = read_blob_meta(key)
+        if not meta:
+            return None
+        path = object_path_for(key)
+        if not path.is_file():
+            return None
+        return path, str(meta.get("contentType") or "application/octet-stream")
+
     try:
-        found = await asyncio.to_thread(read_blob_bytes, key)
+        found = await asyncio.to_thread(_lookup)
     except ValueError:
         return web.Response(text="invalid blob key", status=400)
     if found is None:
         return web.Response(text="blob not found", status=404)
-    data, content_type = found
-    return web.Response(
-        body=data,
-        headers={
-            "Content-Type": content_type,
-            "Content-Length": str(len(data)),
-            "Cache-Control": "public, max-age=31536000, immutable",
-        },
-    )
+    path, content_type = found
+    clean_ct = content_type.split(";", 1)[0].strip().lower()
+    headers = {
+        "Content-Type": content_type,
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if clean_ct == "image/svg+xml" or not (
+        clean_ct.startswith("image/") or clean_ct.startswith("video/") or clean_ct.startswith("audio/")
+    ):
+        headers["Content-Disposition"] = "attachment"
+    return web.FileResponse(path, headers=headers)
 
 
 async def handle_node_engines(request: web.Request) -> web.Response:
@@ -150,7 +179,7 @@ async def handle_bridge_summary_stub(_request: web.Request) -> web.Response:
     )
 
 
-def _serve_static_file(rel_path: str) -> web.Response:
+def _serve_static_file(rel_path: str) -> web.StreamResponse:
     dist_root = CANVAS_DIST_DIR.resolve()
     rel = "index.html" if not rel_path or rel_path == "/" else rel_path.lstrip("/")
     target = (dist_root / rel).resolve()
@@ -168,8 +197,8 @@ def _serve_static_file(rel_path: str) -> web.Response:
             charset="utf-8",
         )
     ctype = STATIC_TYPES.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-    return web.Response(
-        body=target.read_bytes(),
+    return web.FileResponse(
+        target,
         headers={"Content-Type": ctype, "Cache-Control": "no-cache"},
     )
 
@@ -253,7 +282,7 @@ async def handle_workflow_delete(request: web.Request) -> web.Response:
 async def handle_workflow_progress(request: web.Request) -> web.Response:
     pid = request.rel_url.query.get("promptId", "")
     nid = request.rel_url.query.get("nodeId", "")
-    prog = get_comfy_progress(pid, nid)
+    prog = await asyncio.to_thread(get_comfy_progress, pid, nid)
     return web.json_response({"progress": prog})
 
 
@@ -336,7 +365,6 @@ def register_routes(routes: web.RouteTableDef) -> None:
     routes.get("/yoyo_canvas/workflows/{wf_id}")(handle_workflow_get)
     routes.delete("/yoyo_canvas/workflows/{wf_id}")(handle_workflow_delete)
     register_bridge_admin_routes(routes)
-    register_agent_routes(routes)
     routes.get("/yoyo_canvas")(handle_index)
     routes.get("/yoyo_canvas/")(handle_index)
     routes.get("/yoyo_canvas/{tail:.*}")(handle_static)

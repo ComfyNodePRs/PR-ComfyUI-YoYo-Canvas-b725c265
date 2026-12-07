@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import os
@@ -76,6 +78,25 @@ EXT_BY_MIME: dict[str, str] = {
     "audio/ogg": ".ogg",
 }
 
+SAFE_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+
+
+def validate_media_mime(kind: str, mime_type: str, context: str = "") -> str:
+    clean = (mime_type or "").split(";", 1)[0].strip().lower()
+    expected = "image" if kind == "image-mask" else kind
+    if not clean.startswith(f"{expected}/"):
+        raise RuntimeError(f"{context}: mimeType {mime_type} does not match {kind}")
+    if expected == "image" and clean not in SAFE_IMAGE_MIMES:
+        raise ValidationError(f"不支持的图片 MIME 类型：{mime_type}")
+    return clean
+
+
+def decode_b64_bytes(data_b64: str) -> bytes:
+    try:
+        return base64.b64decode("".join(data_b64.split()), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValidationError(f"Base64 数据无效：{exc}") from exc
+
 CHROME_W = 14
 CHROME_H = 33
 
@@ -136,6 +157,8 @@ def req_num(
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValidationError(f"{key} 必须是数字")
     f = float(val)
+    if not math.isfinite(f):
+        raise ValidationError(f"{key} 必须是有限数字")
     if min_val is not None and f < min_val:
         raise ValidationError(f"{key} 不能小于 {min_val}")
     if max_val is not None and f > max_val:
@@ -544,31 +567,37 @@ def find_free_spot(
     pref_y: float,
     width: float,
     height: float,
-    gap: float = 28.0,
 ) -> tuple[float, float]:
     rows = conn.execute(
-        "SELECT x, y, width, height FROM canvas_nodes WHERE project_id = ? AND hidden = 0",
+        "SELECT x, y, width, height FROM canvas_nodes WHERE project_id = ? AND hidden = 0 AND type != 'group'",
         (project_id,),
     ).fetchall()
-    rects = [(r["x"], r["y"], r["width"], r["height"]) for r in rows]
+    rects = [(float(r["x"]), float(r["y"]), float(r["width"]), float(r["height"])) for r in rows]
 
     def overlaps(cx: float, cy: float) -> bool:
         for rx, ry, rw, rh in rects:
-            if (
-                cx < rx + rw + gap
-                and cx + width + gap > rx
-                and cy < ry + rh + gap
-                and cy + height + gap > ry
-            ):
+            if cx < rx + rw and cx + width > rx and cy < ry + rh and cy + height > ry:
                 return True
         return False
 
-    x, y = pref_x, pref_y
-    for _ in range(40):
-        if not overlaps(x, y):
-            return (x, y)
-        y += height + gap
-    return (x, y)
+    if not overlaps(pref_x, pref_y):
+        return (pref_x, pref_y)
+
+    step_x = width + 48.0
+    step_y = height + 28.0
+    candidates: list[tuple[float, float, float]] = []
+    for col in range(3):
+        for row in range(4):
+            if col == 0 and row == 0:
+                continue
+            dx = col * step_x
+            dy = row * step_y
+            candidates.append((dx * dx + dy * dy, pref_x + dx, pref_y + dy))
+    candidates.sort(key=lambda c: c[0])
+    for _dist2, cx, cy in candidates:
+        if not overlaps(cx, cy):
+            return (cx, cy)
+    return (pref_x, pref_y)
 
 
 def attach_result_node(
@@ -666,3 +695,92 @@ def attach_result_node(
     assert row is not None
     record_media_asset(conn, row, title=title, prompt=prompt)
     return row
+
+
+def fork_sibling_for_regen(conn: sqlite3.Connection, source: sqlite3.Row) -> sqlite3.Row:
+    """Fork a sibling node directly below `source` when regenerating an already-filled media node."""
+    if not source["media_blob_key"] or source["type"] not in ("image", "video", "audio"):
+        return source
+    siblings = conn.execute(
+        "SELECT x, y, width, height FROM canvas_nodes WHERE project_id = ?",
+        (source["project_id"],),
+    ).fetchall()
+    sx, sy = float(source["x"]), float(source["y"])
+    sw, sh = float(source["width"]), float(source["height"])
+    step_y = sh + 28.0
+    chosen_y = sy + step_y
+    for row_idx in range(1, 21):
+        yy = sy + row_idx * step_y
+        hit = any(
+            sx < float(s["x"]) + float(s["width"])
+            and sx + sw > float(s["x"])
+            and yy < float(s["y"]) + float(s["height"])
+            and yy + sh > float(s["y"])
+            for s in siblings
+        )
+        if not hit:
+            chosen_y = yy
+            break
+
+    new_id = str(uuid.uuid4())
+    new_seq = reserve_node_seqs(conn, source["project_id"], 1)[0]
+    ts = now_ms()
+    count = conn.execute(
+        "SELECT COUNT(*) AS c FROM canvas_nodes WHERE project_id = ?",
+        (source["project_id"],),
+    ).fetchone()["c"]
+    conn.execute(
+        """
+        INSERT INTO canvas_nodes (
+            id, project_id, seq, type, title, x, y, width, height, content, prompt,
+            status, hidden, group_id, color, free_resize, font_size,
+            gen_status, gen_error, gen_started_at, gen_ratio, gen_size, gen_duration, gen_kind, gen_mode,
+            media_blob_key, mime_type, file_path, poster_blob_key, proxy_blob_key,
+            sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'idle', 0, ?, ?, ?, ?,
+                  'idle', NULL, NULL, ?, NULL, ?, NULL, ?,
+                  NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
+        """,
+        (
+            new_id,
+            source["project_id"],
+            new_seq,
+            source["type"],
+            source["title"],
+            sx,
+            chosen_y,
+            sw,
+            sh,
+            source["prompt"] or "",
+            source["group_id"],
+            source["color"],
+            source["free_resize"],
+            source["font_size"],
+            source["gen_ratio"],
+            source["gen_duration"],
+            source["gen_mode"],
+            count,
+            ts,
+            ts,
+        ),
+    )
+    in_edges = conn.execute(
+        "SELECT from_node_id FROM canvas_edges WHERE project_id = ? AND to_node_id = ? ORDER BY sort_order ASC",
+        (source["project_id"], source["id"]),
+    ).fetchall()
+    edge_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM canvas_edges WHERE project_id = ?",
+        (source["project_id"],),
+    ).fetchone()["c"]
+    for idx, edge in enumerate(in_edges):
+        conn.execute(
+            """
+            INSERT INTO canvas_edges (id, project_id, from_node_id, to_node_id, sort_order, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (str(uuid.uuid4()), source["project_id"], edge["from_node_id"], new_id, edge_count + idx, ts),
+        )
+    conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (ts, source["project_id"]))
+    forked = get_node_row(conn, new_id)
+    assert forked is not None
+    return forked

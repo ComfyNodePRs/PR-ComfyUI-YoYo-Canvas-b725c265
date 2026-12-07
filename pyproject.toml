@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-yoyo-canvas"
-description = "Infinite visual canvas plugin for ComfyUI (pure Python backend) with workflow nodes, Muse bridge, and native tool-calling canvas agent."
+description = "Infinite visual canvas plugin for ComfyUI (pure Python backend) with workflow nodes and Muse bridge."
 version = "1.0.0"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -21,3 +21,7 @@ Issues = "https://github.com/demon820308/ComfyUI-YoYo-Canvas/issues"
 PublisherId = "demon820308"
 DisplayName = "ComfyUI YoYo Canvas"
 Icon = ""
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

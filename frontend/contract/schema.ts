@@ -49,6 +49,7 @@ export const canvasNodes = sqliteTable("canvas_nodes", {
       "prompt-reverse",
       "image-mask",
       "sticky-note",
+      "workflow",
     ],
   }).notNull(),
   title: text("title").notNull(),
@@ -146,6 +147,7 @@ export const assets = sqliteTable("assets", {
       "prompt-reverse",
       "image-mask",
       "sticky-note",
+      "workflow",
     ],
   }).notNull(),
   title: text("title").notNull(),
@@ -214,6 +216,7 @@ export const generationRecords = sqliteTable("generation_records", {
       "prompt-reverse",
       "image-mask",
       "sticky-note",
+      "workflow",
     ],
   }).notNull(),
   genKind: text("gen_kind", {

@@ -707,7 +707,11 @@ def analyze_workflow(
 
     # Check if explicit YoYoInput* / YoYoOutput marker nodes exist (backward compatible)
     has_yoyo_markers = any(
-        isinstance(n, dict) and str(n.get("class_type") or "").startswith("YoYoInput")
+        isinstance(n, dict)
+        and (
+            str(n.get("class_type") or "").startswith("YoYoInput")
+            or str(n.get("class_type") or "") == "YoYoOutput"
+        )
         for n in api_prompt.values()
     )
     if has_yoyo_markers:

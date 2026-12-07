@@ -7,13 +7,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
 from ..blobs import object_path_for
-from ..config import find_binary, get_data_dir, get_projects_dir
+from ..config import PLUGIN_ROOT, find_binary, get_data_dir, get_projects_dir
 
 
 def _custom_dirs_path() -> Path:
@@ -63,9 +64,29 @@ def assert_allowed_project_path(target_path: str | Path) -> Path:
     return p
 
 
+def _validate_custom_project_dir(target: Path) -> Path:
+    resolved = target.resolve()
+    if resolved == resolved.parent:
+        raise ValueError("不能将磁盘根目录作为项目目录")
+    norm = os.path.normcase(str(resolved))
+    blocked = [PLUGIN_ROOT.resolve(), Path(sys.executable).resolve().parent]
+    if sys.platform == "win32":
+        for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"):
+            val = os.environ.get(env_key)
+            if val:
+                blocked.append(Path(val).resolve())
+    else:
+        blocked.extend(Path(p) for p in ("/etc", "/usr", "/bin", "/sbin", "/var", "/System"))
+    for b in blocked:
+        bn = os.path.normcase(str(b))
+        if norm == bn or norm.startswith(bn + os.sep) or bn.startswith(norm + os.sep):
+            raise ValueError(f"不允许使用系统或程序目录作为项目目录：{resolved}")
+    return resolved
+
+
 def ensure_project_dir(dir_name: str, custom_dir: str | None = None) -> str:
     if custom_dir and custom_dir.strip():
-        target = Path(custom_dir.strip()).resolve()
+        target = _validate_custom_project_dir(Path(custom_dir.strip()))
         target.mkdir(parents=True, exist_ok=True)
         register_custom_project_dir(str(target))
         return str(target)
@@ -79,7 +100,7 @@ def ensure_project_dir(dir_name: str, custom_dir: str | None = None) -> str:
 def move_project_dir(
     from_dir: str, to_dir: str, extra_dirs: list[str] | None = None
 ) -> dict[str, Any]:
-    dest = Path(to_dir.strip()).resolve()
+    dest = _validate_custom_project_dir(Path(to_dir.strip()))
     dest.mkdir(parents=True, exist_ok=True)
     register_custom_project_dir(str(dest))
     moved = 0
@@ -88,11 +109,11 @@ def move_project_dir(
     seen: set[str] = set()
     dest_norm = os.path.normcase(str(dest))
     for src_raw in sources:
-        if not src_raw:
+        if not src_raw or not str(src_raw).strip():
             continue
         src = Path(src_raw).resolve()
         src_norm = os.path.normcase(str(src))
-        if src_norm in seen or src_norm == dest_norm or not src.is_dir():
+        if src_norm in seen or src_norm == dest_norm or not src.is_dir() or not is_allowed_project_path(src):
             continue
         seen.add(src_norm)
         for item in src.iterdir():
@@ -104,7 +125,8 @@ def move_project_dir(
                 shutil.copytree(item, target_item, dirs_exist_ok=True)
                 moved += 1
         try:
-            shutil.rmtree(src)
+            if src != src.parent:
+                shutil.rmtree(src)
         except Exception as exc:
             cleanup_warnings.append(f"原目录 {src} 清理失败：{exc}")
     return {
@@ -137,7 +159,7 @@ def write_project_file_b64(
     data_base64: str,
     project_dir: str | None = None,
 ) -> str:
-    return write_project_file(dir_name, file_name, base64.b64decode(data_base64), project_dir)
+    return write_project_file(dir_name, file_name, base64.b64decode("".join(data_base64.split()), validate=True), project_dir)
 
 
 def mirror_blob_to_file(

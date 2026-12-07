@@ -16,9 +16,10 @@ from typing import Any
 from ..blobs import get_blob_url, object_path_for, put_blob, read_blob_bytes
 from ..db import db_transaction, now_ms
 from ..media.files import ensure_project_dir, probe_media_file, write_project_file
-from . import register_action
+from . import ValidationError, register_action
 from .common import (
     NODE_TYPES,
+    decode_b64_bytes,
     expand_home,
     ext_for_mime,
     get_node_row,
@@ -187,8 +188,18 @@ async def import_project_package(args: dict[str, Any]) -> dict[str, Any]:
     data_b64 = req_str(args, "dataBase64", min_len=4, max_len=100_000_000)
 
     def _run() -> dict[str, Any]:
-        raw = base64.b64decode(data_b64)
+        raw = decode_b64_bytes(data_b64)
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > 2000:
+                raise ValidationError("项目包内文件条目过多，已拒绝导入")
+            total_uncompressed = 0
+            for info in infos:
+                if info.file_size < 0 or info.file_size > 128 * 1024 * 1024:
+                    raise ValidationError(f"项目包内单文件过大：{info.filename}")
+                total_uncompressed += info.file_size
+                if total_uncompressed > 256 * 1024 * 1024:
+                    raise ValidationError("项目包解压总体积超过 256MB 限制，已拒绝导入")
             names = set(zf.namelist())
             if "manifest.json" not in names:
                 raise RuntimeError("项目包无效：缺少 manifest.json")
@@ -201,7 +212,12 @@ async def import_project_package(args: dict[str, Any]) -> dict[str, Any]:
             vp = proj_meta.get("viewport") or {}
             vx = float(vp.get("x") or 0)
             vy = float(vp.get("y") or 0)
-            vzoom = float(vp.get("zoom") or 1)
+            try:
+                vzoom = float(vp.get("zoom") or 1)
+            except (TypeError, ValueError):
+                vzoom = 1.0
+            if not (0.05 <= vzoom <= 10.0):
+                vzoom = 1.0
 
             new_proj_id = str(uuid.uuid4())
             dir_name = project_dir_name(base_name, new_proj_id)

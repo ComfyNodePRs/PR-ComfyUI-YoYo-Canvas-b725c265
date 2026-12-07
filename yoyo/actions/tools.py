@@ -390,12 +390,23 @@ async def prepare_poster(args: dict[str, Any]) -> dict[str, Any]:
 
 async def run_tool_node(args: dict[str, Any]) -> dict[str, Any]:
     node_id = req_str(args, "nodeId", min_len=1)
-    frames_action = opt_str(args, "framesAction")
-    grid = opt_str(args, "grid")
-    first_offset = float(args.get("firstOffsetSec") or 0.0)
-    last_offset = float(args.get("lastOffsetSec") if args.get("lastOffsetSec") is not None else 0.05)
-    loop_audio = bool(args.get("loopAudio", True))
-    reverse_mode = opt_str(args, "reverseMode") or "concise"
+    opts = args.get("options") if isinstance(args.get("options"), dict) else {}
+
+    def _opt(key: str, default: Any = None) -> Any:
+        if key in opts and opts[key] is not None:
+            return opts[key]
+        if key in args and args[key] is not None:
+            return args[key]
+        return default
+
+    frames_action = _opt("framesAction")
+    frames_action = str(frames_action) if frames_action is not None else None
+    grid = _opt("grid")
+    grid = str(grid) if grid is not None else None
+    first_offset = float(_opt("firstOffsetSec", 0.0))
+    last_offset = float(_opt("lastOffsetSec", 0.05))
+    loop_audio = bool(_opt("loopAudio", True))
+    reverse_mode = str(_opt("reverseMode", "concise") or "concise")
 
     def _run() -> dict[str, Any]:
         with db_transaction() as conn:
@@ -409,126 +420,156 @@ async def run_tool_node(args: dict[str, Any]) -> dict[str, Any]:
             out_dir = expand_home(proj["workspace_dir"])
             tag = node["id"][:8]
             ntype = node["type"]
-            try:
-                if ntype in ("video-frames", "audio-extract"):
-                    vid = next((n for n in inputs if n["type"] == "video"), None)
-                    if not vid:
-                        err = f"{'视频抽帧' if ntype == 'video-frames' else '提取音频'}需要连入一个视频节点"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    vpath = resolve_usable_file(conn, proj, vid)
-                    if not vpath:
-                        err = "连入的视频文件不可用"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    if ntype == "video-frames":
-                        grid_map = {
-                            "3x3": (3, 3, False),
-                            "4x3": (4, 3, False),
-                            "4x4": (4, 4, False),
-                            "auto": (3, 2, True),
-                        }
-                        gc, gr, ga = grid_map.get(grid or "", (3, 2, False))
-                        frames = extract_frames(
-                            vpath,
-                            out_dir,
-                            f"frames-{tag}",
-                            mode=frames_action or "all",
-                            first_offset_sec=first_offset,
-                            last_offset_sec=last_offset,
-                            grid_cols=gc,
-                            grid_rows=gr,
-                            grid_auto=ga,
-                        )
-                        base = vid["title"] or "视频"
-                        if frames["firstPath"]:
-                            attach_produced_file(
-                                conn, node, file_path=frames["firstPath"], kind="image", title=f"{base} · 首帧"
-                            )
-                        if frames["lastPath"]:
-                            attach_produced_file(
-                                conn, node, file_path=frames["lastPath"], kind="image", title=f"{base} · 尾帧"
-                            )
-                        if frames["gridPath"]:
-                            title = f"{base} · 抽帧表" if grid and grid != "3x2" else f"{base} · 六宫格"
-                            attach_produced_file(
-                                conn, node, file_path=frames["gridPath"], kind="image", title=title
-                            )
-                    else:
-                        apath = extract_audio(vpath, out_dir, f"audio-{tag}.mp3")
-                        attach_produced_file(
-                            conn, node, file_path=apath, kind="audio", title=f"{vid['title'] or '视频'} · 音频"
-                        )
-                    conn.execute(
-                        "UPDATE canvas_nodes SET status='success', gen_status='done', gen_error=NULL, updated_at=? WHERE id=?",
-                        (now_ms(), node_id),
-                    )
-                    return {"status": "done", "error": None}
+            if ntype in ("video-frames", "audio-extract"):
+                vid = next((n for n in inputs if n["type"] == "video"), None)
+                if not vid:
+                    err = f"{'视频抽帧' if ntype == 'video-frames' else '提取音频'}需要连入一个视频节点"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                vpath = resolve_usable_file(conn, proj, vid)
+                if not vpath:
+                    err = "连入的视频文件不可用"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                vid_title = vid["title"] or "视频"
+            elif ntype == "video-compose":
+                vid = next((n for n in inputs if n["type"] == "video"), None)
+                aud = next((n for n in inputs if n["type"] == "audio"), None)
+                if not vid or not aud:
+                    err = "视频配乐需要同时连入一个视频节点和一个音频节点"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                vpath = resolve_usable_file(conn, proj, vid)
+                apath = resolve_usable_file(conn, proj, aud)
+                if not vpath or not apath:
+                    err = "连入的视频或音频文件不可用"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                vid_title = vid["title"] or "视频"
+            elif ntype == "video-relay":
+                vid = next((n for n in inputs if n["type"] == "video"), None)
+                if not vid:
+                    err = "视频接力需要连入一个视频节点"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                vpath = resolve_usable_file(conn, proj, vid)
+                if not vpath:
+                    err = "连入的视频文件不可用"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                vid_id = vid["id"]
+            elif ntype == "prompt-reverse":
+                from .generation import dispatch_prompt_reverse
 
-                if ntype == "video-compose":
-                    vid = next((n for n in inputs if n["type"] == "video"), None)
-                    aud = next((n for n in inputs if n["type"] == "audio"), None)
-                    if not vid or not aud:
-                        err = "视频配乐需要同时连入一个视频节点和一个音频节点"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    vpath = resolve_usable_file(conn, proj, vid)
-                    apath = resolve_usable_file(conn, proj, aud)
-                    if not vpath or not apath:
-                        err = "连入的视频或音频文件不可用"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    cpath = compose_video(vpath, apath, out_dir, f"composed-{tag}.mp4", loop_audio=loop_audio)
-                    res_id = attach_produced_file(
-                        conn, node, file_path=cpath, kind="video", title=f"{vid['title'] or '视频'} · 配乐版"
-                    )
-                    res_row = get_node_row(conn, res_id)
-                    if res_row:
-                        try:
-                            ensure_poster(conn, res_row)
-                        except Exception:
-                            pass
-                    conn.execute(
-                        "UPDATE canvas_nodes SET status='success', gen_status='done', gen_error=NULL, updated_at=? WHERE id=?",
-                        (now_ms(), node_id),
-                    )
-                    return {"status": "done", "error": None}
-
-                if ntype == "video-relay":
-                    vid = next((n for n in inputs if n["type"] == "video"), None)
-                    if not vid:
-                        err = "视频接力需要连入一个视频节点"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    vpath = resolve_usable_file(conn, proj, vid)
-                    if not vpath:
-                        err = "连入的视频文件不可用"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    frames = extract_frames(
-                        vpath, out_dir, f"relay-{tag}", mode="last", last_offset_sec=last_offset
-                    )
-                    if not frames["lastPath"]:
-                        err = "未能从原视频提取到尾帧"
-                        mark_node_failed(conn, node_id, err)
-                        return {"status": "failed", "error": err}
-                    # Delegate video generation dispatch to generation module (wired in P4)
-                    from .generation import dispatch_video_relay
-
-                    return dispatch_video_relay(conn, node, vid, frames["lastPath"])
-
-                if ntype == "prompt-reverse":
-                    from .generation import dispatch_prompt_reverse
-
-                    return dispatch_prompt_reverse(conn, node, proj, inputs, reverse_mode)
-
+                return dispatch_prompt_reverse(conn, node, proj, inputs, reverse_mode)
+            else:
                 err = "不是工具节点"
                 mark_node_failed(conn, node_id, err)
                 return {"status": "failed", "error": err}
-            except Exception as exc:
-                msg = str(exc)
+
+        # Run slow FFmpeg subprocess outside _DB_LOCK
+        try:
+            if ntype == "video-frames":
+                grid_map = {
+                    "3x3": (3, 3, False),
+                    "4x3": (4, 3, False),
+                    "4x4": (4, 4, False),
+                    "auto": (3, 2, True),
+                }
+                gc, gr, ga = grid_map.get(grid or "", (3, 2, False))
+                frames = extract_frames(
+                    vpath,
+                    out_dir,
+                    f"frames-{tag}-{now_ms()}",
+                    mode=frames_action or "all",
+                    first_offset_sec=first_offset,
+                    last_offset_sec=last_offset,
+                    grid_cols=gc,
+                    grid_rows=gr,
+                    grid_auto=ga,
+                )
+            elif ntype == "audio-extract":
+                apath_out = extract_audio(vpath, out_dir, f"audio-{tag}.mp3")
+            elif ntype == "video-compose":
+                cpath = compose_video(vpath, apath, out_dir, f"composed-{tag}.mp4", loop_audio=loop_audio)
+            elif ntype == "video-relay":
+                frames = extract_frames(
+                    vpath, out_dir, f"relay-{tag}", mode="last", last_offset_sec=last_offset
+                )
+        except Exception as exc:
+            msg = str(exc)
+            with db_transaction() as conn:
                 mark_node_failed(conn, node_id, msg)
-                return {"status": "failed", "error": msg}
+            return {"status": "failed", "error": msg}
+
+        with db_transaction() as conn:
+            node = get_node_row(conn, node_id)
+            if not node:
+                return {"status": "failed", "error": "节点不存在"}
+            if ntype == "video-frames":
+                produced = 0
+                if frames["firstPath"]:
+                    attach_produced_file(
+                        conn, node, file_path=frames["firstPath"], kind="image", title=f"{vid_title} · 首帧"
+                    )
+                    produced += 1
+                if frames["lastPath"]:
+                    attach_produced_file(
+                        conn, node, file_path=frames["lastPath"], kind="image", title=f"{vid_title} · 尾帧"
+                    )
+                    produced += 1
+                if frames["gridPath"]:
+                    title = f"{vid_title} · 抽帧表" if grid and grid != "3x2" else f"{vid_title} · 六宫格"
+                    attach_produced_file(
+                        conn, node, file_path=frames["gridPath"], kind="image", title=title
+                    )
+                    produced += 1
+                if produced == 0:
+                    err = "视频抽帧未产出任何图像，请确认 ffmpeg 可用且视频有效"
+                    mark_node_failed(conn, node_id, err)
+                    return {"status": "failed", "error": err}
+                conn.execute(
+                    "UPDATE canvas_nodes SET status='success', gen_status='done', gen_error=NULL, updated_at=? WHERE id=?",
+                    (now_ms(), node_id),
+                )
+                return {"status": "done", "error": None}
+            if ntype == "audio-extract":
+                attach_produced_file(
+                    conn, node, file_path=apath_out, kind="audio", title=f"{vid_title} · 音频"
+                )
+                conn.execute(
+                    "UPDATE canvas_nodes SET status='success', gen_status='done', gen_error=NULL, updated_at=? WHERE id=?",
+                    (now_ms(), node_id),
+                )
+                return {"status": "done", "error": None}
+            if ntype == "video-compose":
+                res_id = attach_produced_file(
+                    conn, node, file_path=cpath, kind="video", title=f"{vid_title} · 配乐版"
+                )
+                res_row = get_node_row(conn, res_id)
+                if res_row:
+                    try:
+                        ensure_poster(conn, res_row)
+                    except Exception:
+                        pass
+                conn.execute(
+                    "UPDATE canvas_nodes SET status='success', gen_status='done', gen_error=NULL, updated_at=? WHERE id=?",
+                    (now_ms(), node_id),
+                )
+                return {"status": "done", "error": None}
+            # video-relay
+            if not frames["lastPath"]:
+                err = "未能从原视频提取到尾帧"
+                mark_node_failed(conn, node_id, err)
+                return {"status": "failed", "error": err}
+            vid_row = get_node_row(conn, vid_id)
+            if not vid_row:
+                err = "连入的视频节点已不存在"
+                mark_node_failed(conn, node_id, err)
+                return {"status": "failed", "error": err}
+            from .generation import dispatch_video_relay
+
+            return dispatch_video_relay(conn, node, vid_row, frames["lastPath"])
 
     return await asyncio.to_thread(_run)
 

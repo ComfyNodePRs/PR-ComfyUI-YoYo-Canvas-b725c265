@@ -85,7 +85,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui", "workflow"]).optional(),
       maskMode: z.enum(["remove", "outfit", "face", "custom"]).optional(),
     }),
     response: genResult,
@@ -108,7 +108,7 @@ export const GenerationActions = {
         ctx,
         db,
         fresh,
-        args.engine,
+        args.engine === "workflow" ? undefined : args.engine,
         args.maskMode,
       );
       ctx.invalidateQueries();
@@ -123,7 +123,7 @@ export const GenerationActions = {
       projectId: z.string(),
       nodeId: z.string(),
       duration: z.number().int().min(1).max(30).optional(),
-      engine: z.enum(["muse", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui", "workflow"]).optional(),
     }),
     response: genResult,
     async handler(ctx, args) {
@@ -142,7 +142,7 @@ export const GenerationActions = {
       });
       const fresh = (await getNodeRow(db, target.id)) ?? target;
       const result = await dispatchVideoGeneration(ctx, db, fresh, {
-        engineOverride: args.engine,
+        engineOverride: args.engine === "workflow" ? undefined : args.engine,
       });
       ctx.invalidateQueries();
       return {
@@ -181,7 +181,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui", "workflow"]).optional(),
       maskMode: z.enum(["remove", "outfit", "face", "custom"]).optional(),
     }),
     response: genResult,
@@ -200,7 +200,7 @@ export const GenerationActions = {
         ctx,
         db,
         fresh,
-        args.engine,
+        args.engine === "workflow" ? undefined : args.engine,
         args.maskMode,
       );
       ctx.invalidateQueries();
@@ -273,7 +273,7 @@ export const GenerationActions = {
     request: z.object({
       projectId: z.string(),
       nodeId: z.string(),
-      engine: z.enum(["muse", "comfyui"]).optional(),
+      engine: z.enum(["muse", "comfyui", "workflow"]).optional(),
     }),
     response: okResponse,
     handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -351,7 +351,7 @@ export const GenerationActions = {
           n.type === "image" || (n.type === "config" && (n.genMode ?? "image") === "image");
         if (isImg) {
           const def: "muse" | "comfyui" = comfyDefaults?.image === "comfyui" ? "comfyui" : "muse";
-          return ctx.localNodeEngines?.getNodeEngine(n.id, def) ?? def;
+          return (ctx.localNodeEngines?.getNodeEngine(n.id, def) ?? def) as GenEngineSource;
         }
         return inferGenerationEngine(n);
       };

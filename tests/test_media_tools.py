@@ -231,6 +231,78 @@ class TestMediaTools(unittest.TestCase):
             self.assertEqual(ef_err["status"], "failed")
             self.assertIn("ffmpeg", ef_err["error"])
 
+    def test_svg_rejected_and_nested_options_and_regen_fork(self) -> None:
+        from yoyo.actions import ACTIONS, ValidationError
+        from yoyo.db import db_transaction
+
+        proj = asyncio.run(ACTIONS["createProject"]({"name": "ToolForkSec"}))
+        pid = proj["id"]
+
+        # SVG upload must be rejected (XSS prevention)
+        with self.assertRaises(ValidationError):
+            asyncio.run(
+                ACTIONS["uploadAsset"](
+                    {
+                        "projectId": pid,
+                        "kind": "image",
+                        "fileName": "x.svg",
+                        "mimeType": "image/svg+xml",
+                        "dataBase64": base64.b64encode(b"<svg/>").decode(),
+                    }
+                )
+            )
+
+        # Regenerating a filled image node forks a sibling below instead of overwriting
+        up = asyncio.run(
+            ACTIONS["uploadMedia"](
+                {
+                    "projectId": pid,
+                    "kind": "image",
+                    "fileName": "base.png",
+                    "mimeType": "image/png",
+                    "dataBase64": _make_png_b64(64, 64),
+                    "x": 100,
+                    "y": 100,
+                    "width": 240,
+                    "height": 240,
+                }
+            )
+        )
+        src_id = up["node"]["id"]
+        with db_transaction() as conn:
+            conn.execute("UPDATE canvas_nodes SET prompt='a cat' WHERE id=?", (src_id,))
+        res = asyncio.run(ACTIONS["generateImage"]({"nodeId": src_id}))
+        self.assertEqual(res["status"], "working")
+        g = asyncio.run(ACTIONS["getProject"]({"id": pid}))
+        self.assertEqual(len(g["nodes"]), 2)
+
+        # find_free_spot ignores group nodes and stays bounded near source
+        from yoyo.actions.common import find_free_spot, get_node_row
+
+        with db_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO canvas_nodes (
+                    id, project_id, type, title, x, y, width, height, content, prompt,
+                    status, hidden, sort_order, created_at, updated_at
+                ) VALUES ('grp-1', ?, 'group', 'G', 0, 0, 2000, 2000, '', '', 'idle', 0, 9, 1, 1)
+                """,
+                (pid,),
+            )
+            sx, sy = find_free_spot(conn, pid, 420.0, 100.0, 320.0, 240.0)
+            self.assertEqual((sx, sy), (420.0, 100.0))
+
+        # Audio cue extraction preserves voice/BGM without copying visual actions
+        from yoyo.actions.generation import build_video_relay_effective_prompt
+
+        relay_txt = build_video_relay_effective_prompt(
+            "少女微笑挥手",
+            "女孩在舞台上托马斯旋转，温柔甜美女声，轻快钢琴背景音乐",
+        )
+        self.assertIn("温柔甜美女声", relay_txt)
+        self.assertIn("轻快钢琴背景音乐", relay_txt)
+        self.assertNotIn("托马斯旋转", relay_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

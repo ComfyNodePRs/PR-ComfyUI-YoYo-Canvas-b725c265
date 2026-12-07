@@ -16,9 +16,11 @@ from urllib.parse import unquote
 from aiohttp import web
 
 from ..actions.common import attach_result_node, expand_home, get_node_row, get_project_row
+from ..actions.records import record_generation_outcome
 from ..actions.tools import deliver_generated_file, mark_node_failed
 from ..config import get_projects_dir
-from ..db import db_transaction
+from ..db import db_transaction, now_ms
+from ..media.files import is_allowed_project_path
 from .jobs import claim_bridge_job, get_bridge_job, list_pending_bridge_jobs, settle_bridge_job
 from .profiles import authenticate_bridge, record_inactive_visit, record_invalid_token
 
@@ -38,12 +40,7 @@ KIND_BY_JOB_KIND = {
 
 _BRIDGE_PORT_STATUS: dict[str, Any] = {"running": False, "port": BRIDGE_PORT, "error": None}
 _BRIDGE_RUNNER: web.AppRunner | None = None
-_AGENT_TURN_SETTLER: Any = None
-
-
-def set_agent_turn_settler(fn: Any) -> None:
-    global _AGENT_TURN_SETTLER
-    _AGENT_TURN_SETTLER = fn
+_CHUNK_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def get_bridge_port_status() -> dict[str, Any]:
@@ -157,7 +154,10 @@ async def handle_bridge_ack_claim(request: web.Request) -> web.Response:
     if err:
         return err
     assert auth is not None
-    body = await request.json() if request.can_read_body else {}
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
     job_id = body.get("jobId") if isinstance(body, dict) else None
     if not auth["isActive"]:
         return web.json_response({"jobId": job_id, "status": "inactive"})
@@ -189,7 +189,10 @@ async def handle_bridge_files(request: web.Request) -> web.Response:
             proj = get_project_row(conn, proj_id)
         if not proj:
             return web.json_response({"error": "project_not_found"}, status=404)
-        root = Path(expand_home(proj["workspace_dir"])).resolve()
+        ws = expand_home(proj["workspace_dir"] or "").strip()
+        if not ws or not is_allowed_project_path(ws):
+            return web.json_response({"error": "invalid_project_workspace"}, status=403)
+        root = Path(ws).resolve()
         full = (root / sub_path).resolve()
         if not _is_inside_dir(root, full):
             return web.json_response({"error": "path_outside_project"}, status=400)
@@ -266,17 +269,9 @@ async def handle_bridge_fail(request: web.Request) -> web.Response:
             if job["nodeId"]:
                 mark_node_failed(conn, job["nodeId"], error_msg, engine="muse")
             settled = settle_bridge_job(conn, job["jobId"], "failed", error_msg)
-            agent_turn_id = None
-            try:
-                p = json.loads(job["payload"])
-                agent_turn_id = p.get("agentTurnId")
-            except Exception:
-                pass
-            return {"jobId": job["jobId"], "status": (settled or job)["status"]}, 200, agent_turn_id
+            return {"jobId": job["jobId"], "status": (settled or job)["status"]}, 200
 
-    res, status, agent_turn_id = await asyncio.to_thread(_run)
-    if agent_turn_id and _AGENT_TURN_SETTLER:
-        _AGENT_TURN_SETTLER(agent_turn_id, {"ok": False, "error": error_msg})
+    res, status = await asyncio.to_thread(_run)
     return web.json_response(res, status=status)
 
 
@@ -310,8 +305,11 @@ async def handle_bridge_result(request: web.Request) -> web.Response:
     if not job_id:
         return web.json_response({"error": "jobId_required"}, status=400)
 
-    with db_transaction() as conn:
-        job = get_bridge_job(conn, job_id)
+    def _get_job() -> dict[str, Any] | None:
+        with db_transaction() as conn:
+            return get_bridge_job(conn, job_id)
+
+    job = await asyncio.to_thread(_get_job)
     if not job:
         return web.json_response({"error": "job_not_found"}, status=404)
     if job["status"] in ("done", "failed"):
@@ -325,13 +323,6 @@ async def handle_bridge_result(request: web.Request) -> web.Response:
             payload = json.loads(job["payload"])
         except Exception:
             payload = {}
-        agent_turn_id = payload.get("agentTurnId") if isinstance(payload, dict) else None
-        if agent_turn_id:
-            with db_transaction() as conn:
-                settle_bridge_job(conn, job_id, "done")
-            if _AGENT_TURN_SETTLER:
-                _AGENT_TURN_SETTLER(agent_turn_id, {"ok": True, "text": text_val})
-            return web.json_response({"jobId": job_id, "status": "done", "agentTurnId": agent_turn_id})
 
         if not job["nodeId"]:
             return web.json_response({"error": "job_has_no_node"}, status=422)
@@ -347,6 +338,23 @@ async def handle_bridge_result(request: web.Request) -> web.Response:
                 res_row = attach_result_node(
                     conn, node, kind="text", title=title, content=text_val, prompt=text_val
                 )
+                ts = now_ms()
+                conn.execute(
+                    """
+                    UPDATE canvas_nodes SET
+                        status = 'success', gen_status = 'done', gen_error = NULL,
+                        gen_started_at = NULL, gen_task_id = NULL, gen_claim_token = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (ts, node["id"]),
+                )
+                record_generation_outcome(
+                    conn,
+                    node,
+                    status="done",
+                    result_node_id=str(res_row["id"]),
+                    gen_engine="muse",
+                )
                 settle_bridge_job(conn, job_id, "done")
                 return {"jobId": job_id, "status": "done", "resultNodeId": res_row["id"]}, 200
 
@@ -360,9 +368,13 @@ async def handle_bridge_result(request: web.Request) -> web.Response:
     if not media_kind:
         return web.json_response({"error": "job_kind_not_media"}, status=422)
 
-    with db_transaction() as conn:
-        node = get_node_row(conn, job["nodeId"])
-        proj = get_project_row(conn, node["project_id"]) if node else None
+    def _get_node_proj() -> tuple[Any, Any]:
+        with db_transaction() as conn:
+            n = get_node_row(conn, job["nodeId"])
+            p = get_project_row(conn, n["project_id"]) if n else None
+            return n, p
+
+    node, proj = await asyncio.to_thread(_get_node_proj)
     if not node:
         return web.json_response({"error": "node_not_found"}, status=404)
     if not proj:
@@ -402,37 +414,40 @@ async def handle_bridge_result(request: web.Request) -> web.Response:
             return web.json_response({"error": "invalid_chunk_headers"}, status=400)
 
         count_path = Path(f"{tmp_path}.chunks")
-        received = 0
-        if count_path.is_file():
-            try:
-                received = int(count_path.read_text(encoding="utf-8").strip())
-            except Exception:
-                received = 0
-        if idx < received:
-            return web.json_response(
-                {"jobId": job_id, "status": "chunk_received", "index": idx, "duplicate": True}
-            )
-        if idx > received:
-            return web.json_response({"error": "chunk_out_of_order", "expected": received}, status=409)
+        lock = _CHUNK_LOCKS.setdefault(job_id, asyncio.Lock())
+        async with lock:
+            received = 0
+            if count_path.is_file():
+                try:
+                    received = int(count_path.read_text(encoding="utf-8").strip())
+                except Exception:
+                    received = 0
+            if idx < received:
+                return web.json_response(
+                    {"jobId": job_id, "status": "chunk_received", "index": idx, "duplicate": True}
+                )
+            if idx > received:
+                return web.json_response({"error": "chunk_out_of_order", "expected": received}, status=409)
 
-        chunk_bytes = await request.read()
-        if len(chunk_bytes) == 0:
-            return web.json_response({"error": "empty_chunk"}, status=400)
-        if len(chunk_bytes) > MAX_CHUNK_BYTES:
-            return web.json_response({"error": "chunk_too_large"}, status=413)
+            chunk_bytes = await request.read()
+            if len(chunk_bytes) == 0:
+                return web.json_response({"error": "empty_chunk"}, status=400)
+            if len(chunk_bytes) > MAX_CHUNK_BYTES:
+                return web.json_response({"error": "chunk_too_large"}, status=413)
 
-        mode = "wb" if idx == 0 else "ab"
-        with open(tmp_path, mode) as f:
-            f.write(chunk_bytes)
-        if tmp_path.stat().st_size > MAX_RESULT_BYTES:
-            tmp_path.unlink(missing_ok=True)
+            mode = "wb" if idx == 0 else "ab"
+            with open(tmp_path, mode) as f:
+                f.write(chunk_bytes)
+            if tmp_path.stat().st_size > MAX_RESULT_BYTES:
+                tmp_path.unlink(missing_ok=True)
+                count_path.unlink(missing_ok=True)
+                return web.json_response({"error": "result_too_large"}, status=413)
+            received += 1
+            count_path.write_text(str(received), encoding="utf-8")
+            if idx < total - 1:
+                return web.json_response({"jobId": job_id, "status": "chunk_received", "index": idx})
             count_path.unlink(missing_ok=True)
-            return web.json_response({"error": "result_too_large"}, status=413)
-        received += 1
-        count_path.write_text(str(received), encoding="utf-8")
-        if idx < total - 1:
-            return web.json_response({"jobId": job_id, "status": "chunk_received", "index": idx})
-        count_path.unlink(missing_ok=True)
+            _CHUNK_LOCKS.pop(job_id, None)
     else:
         # Stream single-shot body to disk
         written = 0

@@ -99,23 +99,20 @@ const runFeedbackRef = useRef<Record<string, NodeRunFeedback>>({});
 const inFlightRunsRef = useRef<Set<string>>(new Set());
 const runFlashTimersRef = useRef<Map<string, number>>(new Map());
 const beginRunFeedback = useCallback((nodeId: string, key: string) => {
-  setRunFeedback((cur) => {
-    if (cur[nodeId]?.activeKey) return cur;
-    const next = {
-      ...cur,
-      [nodeId]: { activeKey: key, startedAt: Date.now(), flash: null },
-    };
-    runFeedbackRef.current = next;
-    return next;
-  });
+  if (runFeedbackRef.current[nodeId]?.activeKey) return;
+  const next = {
+    ...runFeedbackRef.current,
+    [nodeId]: { activeKey: key, startedAt: Date.now(), flash: null },
+  };
+  runFeedbackRef.current = next;
+  setRunFeedback(next);
 }, []);
 const settleRunFeedback = useCallback(
   (nodeId: string, kind: "done" | "failed") => {
-    setRunFeedback((cur) => {
-      const entry = cur[nodeId];
-      if (!entry) return cur;
+    const entry = runFeedbackRef.current[nodeId];
+    if (entry) {
       const next = {
-        ...cur,
+        ...runFeedbackRef.current,
         [nodeId]: {
           activeKey: null,
           startedAt: null,
@@ -123,22 +120,20 @@ const settleRunFeedback = useCallback(
         },
       };
       runFeedbackRef.current = next;
-      return next;
-    });
+      setRunFeedback(next);
+    }
     const old = runFlashTimersRef.current.get(nodeId);
     if (old != null) window.clearTimeout(old);
     runFlashTimersRef.current.set(
       nodeId,
       window.setTimeout(() => {
-        setRunFeedback((cur) => {
-          if (!cur[nodeId]?.flash) return cur;
-          const next = {
-            ...cur,
-            [nodeId]: { activeKey: null, startedAt: null, flash: null },
-          };
-          runFeedbackRef.current = next;
-          return next;
-        });
+        if (!runFeedbackRef.current[nodeId]?.flash) return;
+        const next = {
+          ...runFeedbackRef.current,
+          [nodeId]: { activeKey: null, startedAt: null, flash: null },
+        };
+        runFeedbackRef.current = next;
+        setRunFeedback(next);
       }, 1400),
     );
   },
@@ -148,13 +143,11 @@ const clearRunFeedback = useCallback((nodeId: string) => {
   const old = runFlashTimersRef.current.get(nodeId);
   if (old != null) window.clearTimeout(old);
   runFlashTimersRef.current.delete(nodeId);
-  setRunFeedback((cur) => {
-    if (!cur[nodeId]) return cur;
-    const next = { ...cur };
-    delete next[nodeId];
-    runFeedbackRef.current = next;
-    return next;
-  });
+  if (!runFeedbackRef.current[nodeId]) return;
+  const next = { ...runFeedbackRef.current };
+  delete next[nodeId];
+  runFeedbackRef.current = next;
+  setRunFeedback(next);
 }, []);
 const kickGuardRef = useRef<string>("");
 

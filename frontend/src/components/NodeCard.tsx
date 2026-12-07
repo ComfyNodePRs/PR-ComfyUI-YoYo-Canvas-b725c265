@@ -95,6 +95,7 @@ export function NodeCard({
   showHandles,
   generating,
   feedback,
+  hasWorkflowOutput,
   showMediaInfo,
   onLiveResize,
   onResizeCommit,
@@ -118,6 +119,7 @@ export function NodeCard({
   /** Unified click-to-run feedback record for this node
    * (run-feedback.tsx); undefined when the node never ran here. */
   feedback?: NodeRunFeedback;
+  hasWorkflowOutput?: boolean;
   /** Appearance toggle: show the measured-size badge on media nodes. */
   showMediaInfo: boolean;
   onLiveResize: (id: string, width: number, height: number) => void;
@@ -557,6 +559,7 @@ export function NodeCard({
             inputs={inputs}
             generating={generating}
             feedback={feedback}
+            hasWorkflowOutput={hasWorkflowOutput}
             onPatchNode={onPatchNode}
             onRun={onRunToolNode}
           />

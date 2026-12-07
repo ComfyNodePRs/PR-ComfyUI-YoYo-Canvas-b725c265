@@ -315,6 +315,8 @@ def publish_workflow(name: str, ui: Any, api: dict[str, Any]) -> dict[str, Any]:
         "api": api,
         "ports": ports,
         "outputs": outputs,
+        "hasMarkers": True,
+        "compilerVersion": COMPILER_VERSION,
         "updatedAt": now_ms(),
     }
     atomic_write_text(wf_dir / f"{wf_id}.json", json.dumps(record, ensure_ascii=False, indent=2))
@@ -619,7 +621,15 @@ def _extract_history_outputs(
         if isinstance(out_val.get("yoyo"), list):
             for item in out_val["yoyo"]:
                 if isinstance(item, dict):
-                    node_items.append(dict(item))
+                    copied = dict(item)
+                    if copied.get("kind") != "text" and isinstance(copied.get("path"), str):
+                        fp = Path(copied["path"])
+                        if not (
+                            _is_within_dir(_get_comfy_dir("output"), fp)
+                            or _is_within_dir(_get_comfy_dir("temp"), fp)
+                        ):
+                            continue
+                    node_items.append(copied)
 
         # 2. Standard images / gifs (VHS_VideoCombine) / videos (SaveVideo -> images)
         for field_key in ("images", "gifs", "videos"):
@@ -679,14 +689,21 @@ async def _poll_workflow_result(
 
     base = get_comfy_base_url()
     meta_map = output_meta_by_id or {}
+    def _still_working() -> bool:
+        with db_transaction() as conn:
+            cur = get_node_row(conn, node_id)
+            return bool(cur and cur["gen_status"] == "working" and cur["gen_task_id"] == prompt_id)
+
+    def _fail_in_db(msg: str) -> None:
+        with db_transaction() as conn:
+            mark_node_failed(conn, node_id, msg, engine="workflow")
+
     try:
         async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
             for _ in range(3600):
                 await asyncio.sleep(1.0)
-                with db_transaction() as conn:
-                    cur = get_node_row(conn, node_id)
-                    if not cur or cur["gen_status"] != "working" or cur["gen_task_id"] != prompt_id:
-                        return
+                if not await asyncio.to_thread(_still_working):
+                    return
 
                 try:
                     resp = await client.get(f"{base}/history/{prompt_id}")
@@ -708,8 +725,7 @@ async def _poll_workflow_result(
                             d = m[1] if isinstance(m[1], dict) else {}
                             err_text = f"{d.get('node_type', '节点')} 出错：{d.get('exception_message', '未知错误')}"
                             break
-                    with db_transaction() as conn:
-                        mark_node_failed(conn, node_id, err_text, engine="workflow")
+                    await asyncio.to_thread(_fail_in_db, err_text)
                     return
 
                 outputs = entry.get("outputs") or {}
@@ -739,6 +755,8 @@ async def _poll_workflow_result(
                         proj_dir = Path(expand_home(proj["workspace_dir"])).resolve()
                         proj_dir.mkdir(parents=True, exist_ok=True)
                         last_result_id: str | None = None
+                        landed_count = 0
+                        last_err: str | None = None
 
                         for idx, item in enumerate(collected):
                             kind = item.get("kind", "image")
@@ -755,13 +773,14 @@ async def _poll_workflow_result(
                                     prompt=txt,
                                 )
                                 last_result_id = str(r["id"])
+                                landed_count += 1
                             else:
                                 src_path = Path(str(item.get("path") or ""))
                                 if not src_path.is_file():
+                                    last_err = f"输出文件不存在：{src_path}"
                                     continue
                                 dest_path = proj_dir / f"wf_{node_id[:8]}_{now_ms()}_{idx}{src_path.suffix}"
                                 shutil.copy2(src_path, dest_path)
-                                # Ensure node stays 'working' before each delivery so multi-output batches aren't rejected
                                 conn.execute(
                                     "UPDATE canvas_nodes SET gen_status='working' WHERE id=?",
                                     (node_id,),
@@ -776,8 +795,20 @@ async def _poll_workflow_result(
                                     engine="workflow",
                                     force_attach=True,
                                 )
-                                if res.get("resultNodeId"):
+                                if res.get("status") == "done" and res.get("resultNodeId"):
                                     last_result_id = str(res["resultNodeId"])
+                                    landed_count += 1
+                                elif res.get("error"):
+                                    last_err = str(res["error"])
+
+                        if landed_count == 0:
+                            mark_node_failed(
+                                conn,
+                                node_id,
+                                last_err or "工作流未产出可用的结果文件",
+                                engine="workflow",
+                            )
+                            return
 
                         conn.execute(
                             """
@@ -798,12 +829,13 @@ async def _poll_workflow_result(
 
                 await asyncio.to_thread(_land_all)
                 return
+
+        await asyncio.to_thread(_fail_in_db, "工作流执行超时（超过 1 小时未完成）")
     except asyncio.CancelledError:
         return
     except Exception as exc:
         logger.exception("[workflow] polling failed for %s", node_id)
-        with db_transaction() as conn:
-            mark_node_failed(conn, node_id, f"工作流轮询异常：{exc}", engine="workflow")
+        await asyncio.to_thread(_fail_in_db, f"工作流轮询异常：{exc}")
     finally:
         _ACTIVE_POLL_TASKS.pop(node_id, None)
 
@@ -822,6 +854,9 @@ def record_comfy_progress_event(event: str, data: Any) -> None:
         pid = _ACTIVE_PROMPT_ID or ""
     if not pid:
         return
+    if len(_PROMPT_PROGRESS) > 200 and pid not in _PROMPT_PROGRESS:
+        oldest = next(iter(_PROMPT_PROGRESS))
+        _PROMPT_PROGRESS.pop(oldest, None)
     cur = _PROMPT_PROGRESS.setdefault(
         pid,
         {"promptId": pid, "state": "running", "value": 0, "max": 0, "percent": 0, "node": None},
@@ -865,16 +900,21 @@ def record_comfy_progress_event(event: str, data: Any) -> None:
         cur["state"] = "error"
 
 
+def is_workflow_polling(node_id: str) -> bool:
+    t = _ACTIVE_POLL_TASKS.get(node_id)
+    return bool(t and not t.done())
+
+
 def get_comfy_progress(prompt_id: str, node_id: str = "") -> dict[str, Any] | None:
     pid = (prompt_id or "").strip()
     if not pid and node_id:
         try:
-            from .db import get_db
-
-            row = get_db().execute(
-                "SELECT gen_task_id FROM canvas_nodes WHERE id = ?",
-                (node_id.strip(),),
-            ).fetchone()
+            row = None
+            with db_transaction() as conn:
+                row = conn.execute(
+                    "SELECT gen_task_id FROM canvas_nodes WHERE id = ?",
+                    (node_id.strip(),),
+                ).fetchone()
             if row and row["gen_task_id"]:
                 pid = str(row["gen_task_id"]).strip()
         except Exception:

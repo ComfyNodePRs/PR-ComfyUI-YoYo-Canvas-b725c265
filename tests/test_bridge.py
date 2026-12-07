@@ -340,6 +340,49 @@ class TestMuseBridgeP4(unittest.TestCase):
 
         asyncio.run(_flow())
 
+    def test_security_ingress_and_empty_workspace_blocked(self) -> None:
+        from yoyo.bridge.tunnel import validate_cloudflared_ingress
+        from yoyo.bridge.profiles import add_profile
+        from yoyo.bridge.endpoints import create_bridge_app
+        from yoyo.db import db_transaction, now_ms
+        from aiohttp.test_utils import TestClient, TestServer
+
+        # Bypass attempts like ?3737 on port 8188 or catch-all path must be rejected
+        bad_yml = (
+            "ingress:\n"
+            "  - hostname: a.example.com\n"
+            "    path: ^/bridge/.*\n"
+            "    service: http://localhost:8188/?3737\n"
+            "  - service: http_status:404\n"
+        )
+        self.assertFalse(validate_cloudflared_ingress(bad_yml)["ingressOk"])
+        bad_path = (
+            "ingress:\n"
+            "  - hostname: a.example.com\n"
+            "    path: ^/.*\n"
+            "    service: http://localhost:3737\n"
+            "  - service: http_status:404\n"
+        )
+        self.assertFalse(validate_cloudflared_ingress(bad_path)["ingressOk"])
+
+        prof = add_profile("sec")
+        ts = now_ms()
+        with db_transaction() as conn:
+            conn.execute(
+                "INSERT INTO projects (id, name, workspace_dir, created_at, updated_at) VALUES ('p-empty', 'E', '', ?, ?)",
+                (ts, ts),
+            )
+
+        async def _check() -> None:
+            async with TestClient(TestServer(create_bridge_app())) as client:
+                r = await client.get(
+                    "/bridge/files/_bridge/p-empty/pyproject.toml",
+                    headers={"x-bridge-token": prof["token"]},
+                )
+                self.assertEqual(r.status, 403)
+
+        asyncio.run(_check())
+
 
 if __name__ == "__main__":
     unittest.main()

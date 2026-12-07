@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import logging
 
-from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+if __package__:
+    from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+else:
+    NODE_CLASS_MAPPINGS = {}
+    NODE_DISPLAY_NAME_MAPPINGS = {}
 
 logger = logging.getLogger("ComfyUI-YoYo-Canvas")
 
@@ -33,4 +37,5 @@ def _bootstrap() -> None:
         logger.exception("[ComfyUI-YoYo-Canvas] Failed to initialize plugin (ComfyUI unaffected): %s", exc)
 
 
-_bootstrap()
+if __package__:
+    _bootstrap()

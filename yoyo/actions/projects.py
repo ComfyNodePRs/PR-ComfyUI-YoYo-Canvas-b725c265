@@ -152,9 +152,14 @@ async def change_project_directory(args: dict[str, Any]) -> dict[str, Any]:
                 if os.path.normcase(default_dir) != os.path.normcase(old_dir)
                 else []
             )
-            moved = move_project_dir(old_dir, target_dir, extra_dirs)
-            new_dir = moved["path"]
-            ts = now_ms()
+        moved = move_project_dir(old_dir, target_dir, extra_dirs)
+        new_dir = moved["path"]
+        ts = now_ms()
+        with db_transaction() as conn:
+            nodes = conn.execute(
+                "SELECT id, file_path FROM canvas_nodes WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
             conn.execute(
                 "UPDATE projects SET workspace_dir = ?, updated_at = ? WHERE id = ?",
                 (new_dir, ts, project_id),
@@ -203,6 +208,9 @@ async def delete_project(args: dict[str, Any]) -> dict[str, Any]:
 
     def _run() -> dict[str, Any]:
         with db_transaction() as conn:
+            conn.execute("DELETE FROM assets WHERE project_id = ?", (proj_id,))
+            conn.execute("DELETE FROM generation_records WHERE project_id = ?", (proj_id,))
+            conn.execute("DELETE FROM local_bridge_jobs WHERE project_id = ?", (proj_id,))
             conn.execute("DELETE FROM canvas_nodes WHERE project_id = ?", (proj_id,))
             conn.execute("DELETE FROM canvas_edges WHERE project_id = ?", (proj_id,))
             conn.execute("DELETE FROM projects WHERE id = ?", (proj_id,))

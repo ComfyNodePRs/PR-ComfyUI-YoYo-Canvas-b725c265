@@ -18,8 +18,10 @@ from ..workflows import (
     prepare_workflow_execution,
     start_workflow_poll,
 )
+from ..media.ops import extract_frames
 from . import register_action
-from .common import get_node_row, get_project_row, req_str
+from .common import expand_home, get_node_row, get_project_row, req_str
+from .generation import build_video_relay_effective_prompt, collect_video_source_prompt
 from .tools import collect_inputs, mark_node_failed, resolve_usable_file
 
 
@@ -39,6 +41,7 @@ async def run_workflow_node(args: dict[str, Any]) -> dict[str, Any]:
     node_id = req_str(args, "nodeId", min_len=1)
 
     def _prepare() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+        relay_tasks: list[tuple[str, str, str]] = []
         with db_transaction() as conn:
             node = get_node_row(conn, node_id)
             if not node or node["type"] != "workflow":
@@ -59,29 +62,64 @@ async def run_workflow_node(args: dict[str, Any]) -> dict[str, Any]:
             bindings = cfg.get("bindings") if isinstance(cfg.get("bindings"), dict) else {}
             values = cfg.get("values") if isinstance(cfg.get("values"), dict) else {}
 
+            out_dir = expand_home(proj["workspace_dir"])
             inputs = collect_inputs(conn, node)
             upstream_by_id: dict[str, dict[str, Any]] = {}
             for u in inputs:
-                fp = resolve_usable_file(conn, proj, u) if u["type"] in ("image", "video", "audio") else u["file_path"]
-                upstream_by_id[u["id"]] = {
-                    "id": u["id"],
-                    "type": u["type"],
-                    "title": u["title"],
-                    "prompt": u["prompt"],
-                    "content": u["content"],
-                    "filePath": fp,
-                }
-            api_prompt, effective_prompt = prepare_workflow_execution(
-                wf, node_id, bindings, values, upstream_by_id
+                if u["type"] == "video-relay":
+                    relay_inputs = collect_inputs(conn, u)
+                    vid = next((rn for rn in relay_inputs if rn["type"] == "video"), None)
+                    if not vid:
+                        raise RuntimeError("视频接力节点需要连入一个视频节点")
+                    vpath = resolve_usable_file(conn, proj, vid)
+                    if not vpath:
+                        raise RuntimeError("视频接力连入的视频文件不可用")
+                    relay_tasks.append((u["id"], vpath, out_dir))
+                    own_prompt = (u["prompt"] or u["content"] or "").strip()
+                    prev_prompt = collect_video_source_prompt(conn, vid)
+                    effective_relay = build_video_relay_effective_prompt(own_prompt, prev_prompt)
+                    upstream_by_id[u["id"]] = {
+                        "id": u["id"],
+                        "type": u["type"],
+                        "title": u["title"],
+                        "prompt": effective_relay,
+                        "content": effective_relay,
+                        "filePath": None,
+                    }
+                else:
+                    fp = resolve_usable_file(conn, proj, u) if u["type"] in ("image", "video", "audio") else u["file_path"]
+                    upstream_by_id[u["id"]] = {
+                        "id": u["id"],
+                        "type": u["type"],
+                        "title": u["title"],
+                        "prompt": u["prompt"],
+                        "content": u["content"],
+                        "filePath": fp,
+                    }
+
+        for uid, vpath, out_dir in relay_tasks:
+            frames = extract_frames(
+                vpath, out_dir, f"relay-{uid[:8]}-{now_ms()}", mode="last"
             )
-            return wf, cfg, api_prompt, effective_prompt
+            last_path = frames.get("lastPath")
+            if not last_path:
+                raise RuntimeError("未能从原视频提取到尾帧")
+            upstream_by_id[uid]["filePath"] = last_path
+
+        api_prompt, effective_prompt = prepare_workflow_execution(
+            wf, node_id, bindings, values, upstream_by_id
+        )
+        return wf, cfg, api_prompt, effective_prompt
+
+    def _mark_failed_sync(err_msg: str) -> None:
+        with db_transaction() as conn:
+            mark_node_failed(conn, node_id, err_msg, engine="workflow")
 
     try:
         wf, cfg, api_prompt, effective_prompt = await asyncio.to_thread(_prepare)
     except Exception as exc:
         err = str(exc)
-        with db_transaction() as conn:
-            mark_node_failed(conn, node_id, err, engine="workflow")
+        await asyncio.to_thread(_mark_failed_sync, err)
         return {"status": "failed", "error": err}
 
     base = get_comfy_base_url()
@@ -94,36 +132,37 @@ async def run_workflow_node(args: dict[str, Any]) -> dict[str, Any]:
             data = resp.json() if resp.content else {}
             if resp.status_code == 400:
                 err = _format_comfy_node_errors(data)
-                with db_transaction() as conn:
-                    mark_node_failed(conn, node_id, err, engine="workflow")
+                await asyncio.to_thread(_mark_failed_sync, err)
                 return {"status": "failed", "error": err}
             if resp.status_code >= 400:
                 err = f"提交工作流到 ComfyUI 失败（HTTP {resp.status_code}）"
-                with db_transaction() as conn:
-                    mark_node_failed(conn, node_id, err, engine="workflow")
+                await asyncio.to_thread(_mark_failed_sync, err)
                 return {"status": "failed", "error": err}
             prompt_id = str(data.get("prompt_id") or "")
             if not prompt_id:
                 raise RuntimeError("ComfyUI 未返回 prompt_id")
     except Exception as exc:
         err = f"无法连接 ComfyUI（{base}）：{exc}"
-        with db_transaction() as conn:
-            mark_node_failed(conn, node_id, err, engine="workflow")
+        await asyncio.to_thread(_mark_failed_sync, err)
         return {"status": "failed", "error": err}
 
     cfg["lastPromptId"] = prompt_id
     ts = now_ms()
-    with db_transaction() as conn:
-        conn.execute(
-            """
-            UPDATE canvas_nodes SET
-                content = ?, status = 'loading', gen_status = 'working',
-                gen_error = NULL, gen_started_at = ?, gen_task_id = ?, gen_kind = 'tool',
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (json.dumps(cfg, ensure_ascii=False), ts, prompt_id, ts, node_id),
-        )
+
+    def _mark_working_sync() -> None:
+        with db_transaction() as conn:
+            conn.execute(
+                """
+                UPDATE canvas_nodes SET
+                    content = ?, status = 'loading', gen_status = 'working',
+                    gen_error = NULL, gen_started_at = ?, gen_task_id = ?, gen_kind = 'tool',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(cfg, ensure_ascii=False), ts, prompt_id, ts, node_id),
+            )
+
+    await asyncio.to_thread(_mark_working_sync)
 
     wf_outputs = wf.get("outputs") or []
     output_meta_by_id = {str(o["nodeId"]): o for o in wf_outputs if isinstance(o, dict) and o.get("nodeId")}

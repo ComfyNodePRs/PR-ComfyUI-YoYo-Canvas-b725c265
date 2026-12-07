@@ -123,6 +123,86 @@ const parseSec = (v: string, fallback: number) => {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
+const AUDIO_CUE_RE =
+  /(?:声音|音色|嗓音|女声|男声|童声|口音|语调|语速|旁白|配音|台词|说话|音乐|配乐|BGM|背景音|环境音|音效|voice|vocal|tone|timbre|accent|music|bgm|sound|audio|sfx|dialogue|narrator)/i;
+
+const STRUCTURED_KEY_RE =
+  /^(?:[-*•]\s*)?["']?[a-zA-Z][a-zA-Z0-9_-]{1,32}["']?\s*[:=]\s*/;
+const CJK_RE = /[\u4e00-\u9fff]/;
+const LATIN_RE = /[A-Za-z]/;
+
+function truncateAtBoundary(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const cut = text.slice(0, maxLen);
+  for (const sep of ["。", "；", ". ", "; ", " "]) {
+    const idx = cut.lastIndexOf(sep);
+    if (idx >= Math.floor(maxLen / 2)) {
+      const end = sep === "。" || sep === "；" ? idx + 1 : idx;
+      return cut.slice(0, end).replace(/[ ,;；，]+$/, "");
+    }
+  }
+  return cut.replace(/[ ,;；，]+$/, "");
+}
+
+function isEnglishDominant(text: string): boolean {
+  return Boolean(text) && LATIN_RE.test(text) && !CJK_RE.test(text);
+}
+
+export function extractAudioCues(prevPrompt: string, maxLen = 480): string {
+  const raw = prevPrompt.trim();
+  if (!raw) return "";
+  const parts = raw
+    .split(/[\n。；;，]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const picked: string[] = [];
+  const seen = new Set<string>();
+  for (const p of parts) {
+    if (!AUDIO_CUE_RE.test(p)) continue;
+    const cleaned = p.replace(STRUCTURED_KEY_RE, "").replace(/^["'`\s]+|["'`\s]+$/g, "");
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      picked.push(cleaned);
+    }
+  }
+  if (picked.length === 0) return "";
+  const joiner = isEnglishDominant(raw) ? "; " : "；";
+  let out = "";
+  for (const seg of picked) {
+    const cand = out ? `${out}${joiner}${seg}` : seg;
+    if (cand.length <= maxLen) {
+      out = cand;
+    } else if (!out) {
+      out = truncateAtBoundary(seg, maxLen);
+      break;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+export function buildVideoRelayPreviewPrompt(ownPrompt: string, prevVideoPrompt = ""): string {
+  const own = ownPrompt.trim();
+  const audioCues = extractAudioCues(prevVideoPrompt);
+  const useEn = isEnglishDominant(own || prevVideoPrompt);
+  if (useEn) {
+    const audioClause =
+      audioCues && !own.includes(audioCues) ? `Audio continuity: ${audioCues}. ` : "";
+    if (own) {
+      const sep = /[.!?。！？]$/.test(own) ? "" : ".";
+      return `Continue seamlessly from the reference last frame: ${own}${sep} ${audioClause}Maintain consistent character appearance, voice timbre, lighting, style, and ambient sound without abrupt cuts.`;
+    }
+    return `Continue seamlessly from the reference last frame, preserving composition, character appearance, lighting, and scene. ${audioClause}Evolve subtle motion and camera movement naturally without repeating completed actions or abrupt cuts.`;
+  }
+  const audioClause = audioCues && !own.includes(audioCues) ? `声音延续：${audioCues}。` : "";
+  if (own) {
+    const sep = /[。！？.!?]$/.test(own) ? "" : "。";
+    return `紧接参考图（原视频尾帧）画面自然续接：${own}${sep}${audioClause}保持人物外观、声音音色、画风、光影与环境音效连贯一致。`;
+  }
+  return `紧接参考图（原视频尾帧）的画面构图、人物外观、声音音色、光影色调与场景，${audioClause}顺畅自然地延续当前状态并继续演绎后续细微动作与镜头运动，保持画面与声音连贯、节奏自然，不要重复前段已完成的动作，也不要突兀跳切。`;
+}
+
 /** The compact controls ON the tool node card (the upper half of the
  * spec sheets). Runs go through the same runToolNode path as before;
  * every control stops pointer-down propagation so pressing it never
@@ -132,6 +212,7 @@ export function ToolNodeBody({
   inputs,
   generating,
   feedback,
+  hasWorkflowOutput = false,
   onPatchNode,
   onRun,
 }: {
@@ -139,6 +220,7 @@ export function ToolNodeBody({
   inputs: CanvasNode[];
   generating: boolean;
   feedback?: NodeRunFeedback;
+  hasWorkflowOutput?: boolean;
   onPatchNode?: (id: string, patch: Partial<CanvasNode>) => void;
   onRun: (node: CanvasNode, options?: ToolRunOptions) => void;
 }) {
@@ -309,60 +391,102 @@ export function ToolNodeBody({
           {hint}
         </>
       ) : node.type === "video-relay" ? (
+        (() => {
+          const previewPrompt = buildVideoRelayPreviewPrompt(node.prompt, videoInput?.prompt ?? "");
+          const audioCues = extractAudioCues(videoInput?.prompt ?? "");
+          return (
         <>
           <textarea
             value={node.prompt}
             onChange={(e) => onPatchNode?.(node.id, { prompt: e.target.value })}
             onPointerDown={stopPd}
             placeholder="续接提示词（留空则自动延续原视频）"
-            rows={3}
+            rows={2}
             className="w-full flex-1 resize-none rounded border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1 text-xs text-[var(--text)] placeholder:text-[var(--dim)] focus:border-[var(--accent)] focus:outline-none"
             aria-label="视频接力提示词"
           />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="flex items-center gap-1 text-[11px] text-[var(--dim)]">
-              时长
-              <VideoDurationSelect
-                value={node.genDuration ?? VIDEO_SECONDS_DEFAULT}
-                onChange={(seconds) =>
-                  onPatchNode?.(node.id, { genDuration: seconds })
+          <div
+            onPointerDown={stopPd}
+            className="rounded border border-[var(--border)]/70 bg-[var(--surface-2)]/70 px-2 py-1 text-[10px] leading-4 text-[var(--dim)]"
+          >
+            <div className="mb-0.5 flex items-center justify-between gap-1">
+              <span className="font-medium text-[var(--text)]/80">
+                传给后置的 Prompt 预览{audioCues ? "（含前置声音延续）" : ""}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  onPatchNode?.(node.id, {
+                    prompt: node.prompt.trim()
+                      ? audioCues && !node.prompt.includes(audioCues)
+                        ? `${node.prompt.trim()}，${audioCues}`
+                        : node.prompt
+                      : previewPrompt,
+                  })
                 }
-                stopPointerDown
-                inputClassName="w-12 rounded border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
-              />
-            </label>
-            <button
-              type="button"
-              onClick={() => onRun(node)}
-              onPointerDown={stopPd}
-              disabled={running}
-              className={runBtnClass(
-                "relay",
-                `flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${RUN_PRIMARY} disabled:opacity-40 ${
-                  node.genStatus === "failed" && !fb.flash
-                    ? RUN_FAILED_OUTLINE
-                    : ""
-                }`,
-              )}
-              aria-label="开始接力"
-            >
-              {fb.flash?.kind === "done" && fb.flash.key === "relay" ? (
-                <>
-                  <IconCheck size={12} />
-                  完成
-                </>
-              ) : running ? (
-                <>
-                  <RunSpinner size={11} />
-                  接力中{elapsed >= 1 ? ` ${elapsed}s` : "…"}
-                </>
-              ) : (
-                "开始接力"
-              )}
-            </button>
+                className="shrink-0 rounded bg-[var(--surface-3)] px-1.5 py-0.5 text-[10px] text-[var(--text)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
+              >
+                {node.prompt.trim() && audioCues && !node.prompt.includes(audioCues)
+                  ? "追加声音词"
+                  : "填入编辑"}
+              </button>
+            </div>
+            <p className="line-clamp-3 break-words select-text" title={previewPrompt}>
+              {previewPrompt}
+            </p>
           </div>
+          {hasWorkflowOutput ? (
+            <p className="rounded bg-[var(--surface-2)] px-2 py-1 text-[11px] leading-4 text-[var(--dim)]">
+              已连接工作流 · 运行右侧工作流时自动提取尾帧并注入提示词
+            </p>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1 text-[11px] text-[var(--dim)]">
+                时长
+                <VideoDurationSelect
+                  value={node.genDuration ?? VIDEO_SECONDS_DEFAULT}
+                  onChange={(seconds) =>
+                    onPatchNode?.(node.id, { genDuration: seconds })
+                  }
+                  stopPointerDown
+                  inputClassName="w-12 rounded border border-[var(--border)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => onRun(node)}
+                onPointerDown={stopPd}
+                disabled={running}
+                className={runBtnClass(
+                  "relay",
+                  `flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs ${RUN_PRIMARY} disabled:opacity-40 ${
+                    node.genStatus === "failed" && !fb.flash
+                      ? RUN_FAILED_OUTLINE
+                      : ""
+                  }`,
+                )}
+                aria-label="开始接力"
+              >
+                {fb.flash?.kind === "done" && fb.flash.key === "relay" ? (
+                  <>
+                    <IconCheck size={12} />
+                    完成
+                  </>
+                ) : running ? (
+                  <>
+                    <RunSpinner size={11} />
+                    接力中{elapsed >= 1 ? ` ${elapsed}s` : "…"}
+                  </>
+                ) : (
+                  "开始接力"
+                )}
+              </button>
+            </div>
+          )}
           {hint}
         </>
+          );
+        })()
       ) : node.type === "video-compose" ? (
         <>
           <div className="flex flex-wrap items-center gap-2">

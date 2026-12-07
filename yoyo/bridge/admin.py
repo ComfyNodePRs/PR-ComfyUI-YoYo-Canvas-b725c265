@@ -32,7 +32,7 @@ from .profiles import (
     profile_last_seen_at,
     rename_profile,
 )
-from .tunnel import is_valid_hostname, tunnel_wizard
+from .tunnel import is_valid_hostname, tunnel_wizard, validate_cloudflared_ingress
 
 logger = logging.getLogger("ComfyUI-YoYo-Canvas")
 
@@ -50,64 +50,8 @@ def parse_cloudflared_config(config_path: Path) -> dict[str, Any]:
     if not config_path.is_file():
         return {"exists": False, "ingressOk": False, "hostname": "", "reason": "未找到 cloudflared 配置文件"}
     text = config_path.read_text(encoding="utf-8", errors="ignore")
-    lines = text.splitlines()
-    in_ingress = False
-    rules: list[dict[str, str]] = []
-    cur: dict[str, str] = {}
-    for raw in lines:
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if re.match(r"^ingress\s*:", stripped):
-            in_ingress = True
-            continue
-        if in_ingress and not raw[0].isspace() and not stripped.startswith("-"):
-            break
-        if not in_ingress:
-            continue
-        if stripped.startswith("-"):
-            if cur:
-                rules.append(cur)
-            cur = {}
-            rest = stripped[1:].strip()
-            if ":" in rest:
-                k, v = rest.split(":", 1)
-                cur[k.strip()] = v.strip().strip("'\"")
-        elif ":" in stripped:
-            k, v = stripped.split(":", 1)
-            cur[k.strip()] = v.strip().strip("'\"")
-    if cur:
-        rules.append(cur)
-
-    if not rules:
-        return {"exists": True, "ingressOk": False, "hostname": "", "reason": "config.yml 缺少 ingress 规则"}
-
-    bridge_rule = None
-    hostname = ""
-    for r in rules:
-        svc = r.get("service", "")
-        path = r.get("path", "")
-        if "3737" in svc and ("/bridge/" in path or path == "^/bridge/.*"):
-            bridge_rule = r
-            hostname = r.get("hostname", "")
-            break
-
-    last_rule = rules[-1]
-    has_404 = "http_status:404" in last_rule.get("service", "")
-    unsafe = any(
-        r is not last_rule and "3737" not in r.get("service", "") and "http_status:404" not in r.get("service", "")
-        for r in rules
-    )
-    ingress_ok = bool(bridge_rule) and has_404 and not unsafe
-    reason = None
-    if not bridge_rule:
-        reason = "缺少 path: ^/bridge/.* -> http://localhost:3737 规则"
-    elif not has_404:
-        reason = "ingress 最后一条规则必须是 http_status:404"
-    elif unsafe:
-        reason = "检测到指向非 3737 端口的规则，已拒绝以防暴露 ComfyUI"
-
-    return {"exists": True, "ingressOk": ingress_ok, "hostname": hostname, "reason": reason}
+    res = validate_cloudflared_ingress(text)
+    return {"exists": True, **res}
 
 
 async def _get_diagnosis(force_fresh: bool = False) -> dict[str, Any]:

@@ -39,10 +39,6 @@ def get_workflows_dir() -> Path:
     return get_data_dir() / "workflows"
 
 
-def get_agent_dir() -> Path:
-    return get_data_dir() / "agent"
-
-
 def get_exports_dir() -> Path:
     return get_data_dir() / "exports"
 

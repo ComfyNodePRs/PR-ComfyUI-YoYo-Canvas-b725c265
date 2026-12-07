@@ -14,6 +14,7 @@ from ..media.files import mirror_blob_to_file, probe_media_file
 from . import ValidationError, register_action
 from .common import (
     NODE_TYPES,
+    decode_b64_bytes,
     expand_home,
     ext_for_mime,
     get_node_row,
@@ -30,6 +31,7 @@ from .common import (
     reserve_node_seqs,
     safe_blob_url,
     to_node,
+    validate_media_mime,
 )
 
 MEDIA_KINDS = frozenset({"image", "video", "audio"})
@@ -136,14 +138,14 @@ async def upload_asset(args: dict[str, Any]) -> dict[str, Any]:
     data_b64 = req_str(args, "dataBase64", max_len=350_000_000)
 
     def _run() -> dict[str, Any]:
-        if not mime_type.startswith(f"{kind}/"):
-            raise RuntimeError(f"uploadAsset: mimeType {mime_type} does not match kind {kind}")
+        clean_mime = validate_media_mime(kind, mime_type, "uploadAsset")
+        raw_bytes = decode_b64_bytes(data_b64)
         with db_transaction() as conn:
             if not get_project_row(conn, project_id):
                 raise RuntimeError("uploadAsset: project not found")
             aid = str(uuid.uuid4())
             blob_key = f"assets/{aid}"
-            put_blob(blob_key, base64.b64decode(data_b64), mime_type)
+            put_blob(blob_key, raw_bytes, clean_mime)
             conn.execute(
                 """
                 INSERT INTO assets (

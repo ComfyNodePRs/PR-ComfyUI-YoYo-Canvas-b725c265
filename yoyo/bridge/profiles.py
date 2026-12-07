@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from ..db import now_ms
 MAX_BRIDGE_PROFILES = 8
 ENV_PROFILE_ID = "env"
 
+_PROFILES_LOCK = threading.RLock()
 _LAST_SEEN: dict[str, int] = {}
 _PROCESS_STARTED_AT = now_ms()
 _LAST_INVALID_TOKEN_AT: int | None = None
@@ -114,33 +116,36 @@ def effective_profiles() -> dict[str, Any]:
 def touch_profile(profile_id: str) -> None:
     global _LAST_INVALID_TOKEN_AT
     ts = now_ms()
-    _LAST_SEEN[profile_id] = ts
-    _LAST_INVALID_TOKEN_AT = None
-    if profile_id == ENV_PROFILE_ID:
-        return
-    file_data = read_profiles_file()
-    for p in file_data["profiles"]:
-        if p["id"] == profile_id and not p.get("everConnectedAt"):
-            p["everConnectedAt"] = ts
-            try:
-                _write_profiles_file(file_data)
-            except Exception:
-                pass
-            break
+    with _PROFILES_LOCK:
+        _LAST_SEEN[profile_id] = ts
+        _LAST_INVALID_TOKEN_AT = None
+        if profile_id == ENV_PROFILE_ID:
+            return
+        file_data = read_profiles_file()
+        for p in file_data["profiles"]:
+            if p["id"] == profile_id and not p.get("everConnectedAt"):
+                p["everConnectedAt"] = ts
+                try:
+                    _write_profiles_file(file_data)
+                except Exception:
+                    pass
+                break
 
 
 def record_invalid_token() -> None:
     global _LAST_INVALID_TOKEN_AT
-    _LAST_INVALID_TOKEN_AT = now_ms()
+    with _PROFILES_LOCK:
+        _LAST_INVALID_TOKEN_AT = now_ms()
 
 
 def record_inactive_visit(profile: dict[str, Any]) -> None:
     global _LAST_INACTIVE_VISIT
-    _LAST_INACTIVE_VISIT = {
-        "profileId": profile["id"],
-        "label": profile["label"],
-        "at": now_ms(),
-    }
+    with _PROFILES_LOCK:
+        _LAST_INACTIVE_VISIT = {
+            "profileId": profile["id"],
+            "label": profile["label"],
+            "at": now_ms(),
+        }
 
 
 def profile_last_seen_at(profile_id: str) -> int | None:
@@ -180,60 +185,64 @@ def mask_token(token: str) -> str:
 
 
 def add_profile(label: str | None = None) -> dict[str, Any]:
-    file_data = read_profiles_file()
-    if len(file_data["profiles"]) >= MAX_BRIDGE_PROFILES:
-        raise ValueError(f"桥账号档案最多 {MAX_BRIDGE_PROFILES} 个，已存满；先删掉不用的档案再新增")
-    clean = label.strip() if isinstance(label, str) and label.strip() else None
-    if not clean:
-        existing_labels = {p["label"] for p in file_data["profiles"]}
-        n = 1
-        while f"账号 {n}" in existing_labels:
-            n += 1
-        clean = f"账号 {n}"
-    prof = {
-        "id": str(uuid.uuid4()),
-        "label": clean,
-        "token": secrets.token_hex(24),
-        "createdAt": now_ms(),
-        "everConnectedAt": None,
-    }
-    file_data["profiles"].append(prof)
-    if not file_data["activeProfileId"]:
-        file_data["activeProfileId"] = prof["id"]
-    _write_profiles_file(file_data)
-    return prof
+    with _PROFILES_LOCK:
+        file_data = read_profiles_file()
+        if len(file_data["profiles"]) >= MAX_BRIDGE_PROFILES:
+            raise ValueError(f"桥账号档案最多 {MAX_BRIDGE_PROFILES} 个，已存满；先删掉不用的档案再新增")
+        clean = label.strip() if isinstance(label, str) and label.strip() else None
+        if not clean:
+            existing_labels = {p["label"] for p in file_data["profiles"]}
+            n = 1
+            while f"账号 {n}" in existing_labels:
+                n += 1
+            clean = f"账号 {n}"
+        prof = {
+            "id": str(uuid.uuid4()),
+            "label": clean,
+            "token": secrets.token_hex(24),
+            "createdAt": now_ms(),
+            "everConnectedAt": None,
+        }
+        file_data["profiles"].append(prof)
+        if not file_data["activeProfileId"]:
+            file_data["activeProfileId"] = prof["id"]
+        _write_profiles_file(file_data)
+        return prof
 
 
 def rename_profile(profile_id: str, label: str) -> dict[str, Any]:
-    file_data = read_profiles_file()
-    trimmed = label.strip()
-    if not trimmed:
-        raise ValueError("备注名不能为空")
-    for p in file_data["profiles"]:
-        if p["id"] == profile_id:
-            p["label"] = trimmed
-            _write_profiles_file(file_data)
-            return p
-    raise ValueError("要改备注的档案不存在")
+    with _PROFILES_LOCK:
+        file_data = read_profiles_file()
+        trimmed = label.strip()
+        if not trimmed:
+            raise ValueError("备注名不能为空")
+        for p in file_data["profiles"]:
+            if p["id"] == profile_id:
+                p["label"] = trimmed
+                _write_profiles_file(file_data)
+                return p
+        raise ValueError("要改备注的档案不存在")
 
 
 def activate_profile(profile_id: str) -> dict[str, Any]:
-    file_data = read_profiles_file()
-    for p in file_data["profiles"]:
-        if p["id"] == profile_id:
-            file_data["activeProfileId"] = profile_id
-            _write_profiles_file(file_data)
-            return p
-    raise ValueError("要设为当前的档案不存在")
+    with _PROFILES_LOCK:
+        file_data = read_profiles_file()
+        for p in file_data["profiles"]:
+            if p["id"] == profile_id:
+                file_data["activeProfileId"] = profile_id
+                _write_profiles_file(file_data)
+                return p
+        raise ValueError("要设为当前的档案不存在")
 
 
 def delete_profile(profile_id: str) -> dict[str, Any]:
-    file_data = read_profiles_file()
-    for idx, p in enumerate(file_data["profiles"]):
-        if p["id"] == profile_id:
-            removed = file_data["profiles"].pop(idx)
-            if file_data["activeProfileId"] == profile_id:
-                file_data["activeProfileId"] = None
-            _write_profiles_file(file_data)
-            return removed
-    raise ValueError("要删除的档案不存在")
+    with _PROFILES_LOCK:
+        file_data = read_profiles_file()
+        for idx, p in enumerate(file_data["profiles"]):
+            if p["id"] == profile_id:
+                removed = file_data["profiles"].pop(idx)
+                if file_data["activeProfileId"] == profile_id:
+                    file_data["activeProfileId"] = None
+                _write_profiles_file(file_data)
+                return removed
+        raise ValueError("要删除的档案不存在")

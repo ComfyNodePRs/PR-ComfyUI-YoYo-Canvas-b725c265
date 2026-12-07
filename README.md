@@ -5,7 +5,6 @@ Pure Python infinite visual canvas plugin for ComfyUI (runs in-process without B
 - Top-bar drawer infinite visual canvas (`/yoyo_canvas/`)
 - **ComfyUI Workflow Nodes**: Publish any ComfyUI workflow as a canvas node via `YoYoInput*` / `YoYoOutput` marker nodes
 - **Muse Cloud Bridge**: Standalone `/bridge/*` listener on `127.0.0.1:3737`
-- **Native Tool-Calling Canvas Agent**: Supports OpenAI-compatible, Anthropic, and Muse Bridge providers
 - **Media Editing & Project Packages**: Crop, split, upscale, video frame extraction, audio extraction/composition, and `.yoyo-canvas.zip` import/export
 
 ## Installation (Comfy Registry / ComfyUI-Manager)
@@ -20,7 +19,6 @@ Pure Python infinite visual canvas plugin for ComfyUI (runs in-process without B
 - 顶部抽屉式无限画布（`/yoyo_canvas/`）
 - **ComfyUI 工作流节点**：通过 `YoYoInput*` / `YoYoOutput` 标记节点将任意 ComfyUI 工作流发布为画布节点
 - **Muse 云端桥**：在 `127.0.0.1:3737` 独立监听 `/bridge/*`，与云端「YoYo桥」逐字节协议兼容
-- **原生工具调用画布 Agent**：支持 OpenAI 兼容 / Anthropic / Muse 桥三通道
 - 媒体编辑（裁剪 / 切分 / 放大 / 视频抽帧 / 提取音频 / 配乐 / 合并）与 `.yoyo-canvas.zip` 项目包导入导出
 
 ## 安装与运行

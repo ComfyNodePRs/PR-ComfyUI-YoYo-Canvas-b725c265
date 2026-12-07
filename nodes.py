@@ -205,6 +205,8 @@ class YoYoOutput:
             for idx, img_tensor in enumerate(images):
                 arr = img_tensor.cpu().numpy() if hasattr(img_tensor, "cpu") else np.asarray(img_tensor)
                 arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+                if arr.ndim == 3 and arr.shape[2] == 1:
+                    arr = arr[:, :, 0]
                 fname = f"yoyo_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}_{idx}.png"
                 target = out_dir / fname
                 Image.fromarray(arr).save(target, format="PNG")

@@ -308,7 +308,7 @@ export type SpaceQueryInvalidationInput =
   | SpaceQueryInvalidation
   | SpaceQueryInvalidationBatch;
 
-export type LocalNodeEngine = "muse" | "workflow";
+export type LocalNodeEngine = "muse" | "comfyui" | "workflow";
 
 export interface LocalNodeEnginesClient {
   getNodeEngine(nodeId: string, defaultEngine?: LocalNodeEngine): LocalNodeEngine;

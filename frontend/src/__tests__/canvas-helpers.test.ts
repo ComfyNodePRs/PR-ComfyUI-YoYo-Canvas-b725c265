@@ -52,6 +52,16 @@ describe("gesture-math", () => {
   });
 });
 
+import {
+  computeAutoBindings,
+  matchesPortKind,
+  type WorkflowSummary,
+} from "../components/workflow-utils";
+import {
+  buildVideoRelayPreviewPrompt,
+  extractAudioCues,
+} from "../components/ToolNodeBody";
+
 describe("app-helpers", () => {
   test("EXTENSION_ENTRIES 包含 8 类扩展工具入口", () => {
     expect(EXTENSION_ENTRIES.map((e) => e.type)).toEqual([
@@ -149,5 +159,40 @@ describe("app-helpers", () => {
     expect(pickNextProjectId(list, "p3")).toBe("p2");
     expect(pickNextProjectId([{ id: "p1" }], "p1")).toBeNull();
     expect(pickNextProjectId(list, "missing")).toBe("p1");
+  });
+
+  test("video-relay 同时匹配并自动绑定到工作流的首帧图与提示词端口", () => {
+    const relayNode = { id: "relay-1", type: "video-relay" } as CanvasNode;
+    expect(matchesPortKind(relayNode, "image")).toBe(true);
+    expect(matchesPortKind(relayNode, "text")).toBe(true);
+    const wf = {
+      id: "wf-i2v",
+      name: "I2V",
+      source: "saved",
+      ports: [
+        { key: "first", nodeId: "1", name: "首帧", kind: "image", role: "first_frame" },
+        { key: "prompt", nodeId: "2", name: "提示词", kind: "text", role: "prompt" },
+      ],
+      outputs: [],
+      updatedAt: 0,
+    } as unknown as WorkflowSummary;
+    const res = computeAutoBindings(wf, [relayNode], {});
+    expect(res.changed).toBe(true);
+    expect(res.bindings).toEqual({ first: "relay-1", prompt: "relay-1" });
+
+    const cues = extractAudioCues("少年在街头奔跑，低沉沙哑男声，雨夜环境音");
+    expect(cues).toBe("低沉沙哑男声；雨夜环境音");
+    const preview = buildVideoRelayPreviewPrompt("继续向前走", "少年在街头奔跑，低沉沙哑男声");
+    expect(preview).toContain("低沉沙哑男声");
+    expect(preview).not.toContain("街头奔跑");
+
+    const enSrc =
+      "overall_soundscape: Cold mountain air moves steadily through the plum branches.\nnon_diegetic_music: A sparse guzheng pattern plays gently.";
+    const enCues = extractAudioCues(enSrc);
+    expect(enCues).not.toContain("overall_soundscape:");
+    expect(enCues).not.toContain("non_diegetic_music:");
+    expect(enCues).toContain("A sparse guzheng pattern plays gently.");
+    const enPreview = buildVideoRelayPreviewPrompt("", enSrc);
+    expect(enPreview.startsWith("Continue seamlessly")).toBe(true);
   });
 });

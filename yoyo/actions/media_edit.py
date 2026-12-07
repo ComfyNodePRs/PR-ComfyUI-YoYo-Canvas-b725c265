@@ -13,6 +13,7 @@ from ..media.files import probe_media_file, write_project_file_b64
 from ..media.ops import crop_image, extract_frames, merge_videos, split_image, upscale_image
 from . import ValidationError, register_action
 from .common import (
+    decode_b64_bytes,
     expand_home,
     ext_for_mime,
     get_node_row,
@@ -25,6 +26,7 @@ from .common import (
     req_str,
     reserve_node_seqs,
     to_node,
+    validate_media_mime,
 )
 from .tools import attach_produced_file, ensure_poster, ensure_proxy, resolve_usable_file
 
@@ -44,17 +46,14 @@ async def replace_node_media(args: dict[str, Any]) -> dict[str, Any]:
             node = get_node_row(conn, node_id)
             if not node or node["type"] not in ("image", "image-mask", "video", "audio"):
                 raise RuntimeError("replaceNodeMedia: node not found or not a media node")
-            expected_prefix = "image/" if node["type"] == "image-mask" else f"{node['type']}/"
-            if not mime_type.startswith(expected_prefix):
-                raise RuntimeError(
-                    f"replaceNodeMedia: mimeType {mime_type} does not match node type {node['type']}"
-                )
+            clean_mime = validate_media_mime(node["type"], mime_type, "replaceNodeMedia")
+            raw_bytes = decode_b64_bytes(data_b64)
             proj = get_project_row(conn, node["project_id"])
             if not proj:
                 raise RuntimeError("replaceNodeMedia: project not found")
 
             blob_key = f"media/{node['project_id']}/{node['id']}"
-            put_blob(blob_key, base64.b64decode(data_b64), mime_type)
+            put_blob(blob_key, raw_bytes, clean_mime)
 
             file_path = None
             try:
@@ -79,7 +78,7 @@ async def replace_node_media(args: dict[str, Any]) -> dict[str, Any]:
             poster_key = None
             if node["type"] == "image-mask" and strokes_b64:
                 poster_key = f"media/{node['project_id']}/{node['id']}/mask-strokes"
-                put_blob(poster_key, base64.b64decode(strokes_b64), "image/png")
+                put_blob(poster_key, decode_b64_bytes(strokes_b64), "image/png")
 
             new_prompt = (
                 mask_state_json
@@ -132,13 +131,15 @@ async def upload_media(args: dict[str, Any]) -> dict[str, Any]:
     height = req_num(args, "height", min_val=30, max_val=4000)
 
     def _run() -> dict[str, Any]:
-        if not mime_type.startswith(f"{kind}/"):
-            raise RuntimeError(f"uploadMedia: mimeType {mime_type} does not match kind {kind}")
+        clean_mime = validate_media_mime(kind, mime_type, "uploadMedia")
+        raw_bytes = decode_b64_bytes(data_b64)
         with db_transaction() as conn:
             proj = get_project_row(conn, project_id)
+            if not proj:
+                raise RuntimeError("uploadMedia: project not found")
             node_id = str(uuid.uuid4())
             blob_key = f"media/{project_id}/{node_id}"
-            put_blob(blob_key, base64.b64decode(data_b64), mime_type)
+            put_blob(blob_key, raw_bytes, clean_mime)
 
             file_path = None
             if proj:

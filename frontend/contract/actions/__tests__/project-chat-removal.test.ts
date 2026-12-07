@@ -52,7 +52,7 @@ async function makeDb(upto?: string): Promise<{ client: Client; db: Db }> {
 
 async function projectColumns(client: Client): Promise<string[]> {
   const rs = await client.execute("PRAGMA table_info(projects)");
-  return rs.rows.map((r) => String(r.name));
+  return rs.rows.map((r: Record<string, unknown>) => String(r.name));
 }
 
 function stubCtx(db: Db): Ctx {
@@ -99,6 +99,7 @@ describe("项目 action 契约无 chat 字段", () => {
 
   test("createProject 返回只有 id 与 workspaceDir", async () => {
     const { db } = await makeDb();
+    process.env.YOYO_LOCAL_ROOT ??= "/tmp/yoyo-chat-removal-test";
     const ctx = stubCtx(db);
     const res = await ProjectsActions.createProject.handler(ctx, { name: "沙箱新项目" });
     expect(Object.keys(res).sort()).toEqual(["id", "workspaceDir"]);
@@ -107,6 +108,7 @@ describe("项目 action 契约无 chat 字段", () => {
 
   test("listProjects / getProject 的项目对象不含 chat 字段", async () => {
     const { db } = await makeDb();
+    process.env.YOYO_LOCAL_ROOT ??= "/tmp/yoyo-chat-removal-test";
     const ctx = stubCtx(db);
     const created = await ProjectsActions.createProject.handler(ctx, { name: "沙箱项目" });
     const list = await ProjectsActions.listProjects.handler(ctx, {});
@@ -119,6 +121,7 @@ describe("项目 action 契约无 chat 字段", () => {
 
   test("processQueue 输出不含 chatRecovered", async () => {
     const { db } = await makeDb();
+    process.env.YOYO_LOCAL_ROOT ??= "/tmp/yoyo-chat-removal-test";
     const ctx = stubCtx(db);
     const res = await GenerationActions.processQueue.handler(ctx, {});
     expect(res).not.toHaveProperty("chatRecovered");

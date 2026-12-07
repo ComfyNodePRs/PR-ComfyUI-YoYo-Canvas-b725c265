@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from typing import Any
 
@@ -10,13 +11,15 @@ from ..bridge.jobs import cancel_node_bridge_jobs, create_bridge_job
 from ..bridge.spawn_message import parse_spawn_message
 from ..db import db_transaction, now_ms
 from ..workflows import stop_comfy_prompt
-from . import register_action
+from . import ValidationError, register_action
 from .common import (
     DIRECT_IMAGE_RATIOS,
     IMAGE_RATIO_SIZES,
+    TOOL_TYPES,
     clamp_video_seconds,
     compute_video_size,
     expand_home,
+    fork_sibling_for_regen,
     get_node_row,
     get_project_row,
     iso_from_ms,
@@ -183,10 +186,22 @@ def _check_engine_not_workflow(node_id: str, explicit_engine: str | None) -> str
     return None
 
 
+def _copy_node_engine(from_id: str, to_id: str) -> None:
+    if from_id == to_id:
+        return
+    from ..routes import load_node_engines, save_node_engines
+
+    mapping = load_node_engines()
+    if from_id in mapping and mapping.get(to_id) != mapping[from_id]:
+        mapping[to_id] = mapping[from_id]
+        save_node_engines(mapping)
+
+
 def _dispatch_image(
     conn: sqlite3.Connection,
     node: sqlite3.Row,
     explicit_engine: str | None = None,
+    mask_mode: str | None = None,
 ) -> dict[str, Any]:
     hint = _check_engine_not_workflow(node["id"], explicit_engine)
     if hint:
@@ -208,8 +223,8 @@ def _dispatch_image(
         return {"status": "failed", "error": msg}
 
     ratio = normalize_image_ratio(node["gen_ratio"])
-    # Direct channel when ratio in (16:9, 9:16, 1:1) and no refs
-    if not img_refs and ratio in DIRECT_IMAGE_RATIOS:
+    # Direct channel when ratio in (16:9, 9:16, 1:1) and no refs and no maskMode
+    if not img_refs and not mask_mode and ratio in DIRECT_IMAGE_RATIOS:
         orientation = "landscape" if ratio == "16:9" else "portrait" if ratio == "9:16" else "square"
         job = create_bridge_job(
             conn,
@@ -229,6 +244,9 @@ def _dispatch_image(
         msg = build_image_spawn_message(
             node["id"], node["title"] or "", prompt, ratio, img_refs, proj["workspace_dir"]
         )
+        payload: dict[str, Any] = {"message": msg, "parsed": parse_spawn_message(msg)}
+        if mask_mode:
+            payload["maskMode"] = mask_mode
         job = create_bridge_job(
             conn,
             kind="task-image",
@@ -236,7 +254,7 @@ def _dispatch_image(
             node_id=node["id"],
             expects_action="completeImageGeneration",
             dedupe_key=f"yoyo-image-gen-{node['id']}",
-            payload={"message": msg, "parsed": parse_spawn_message(msg)},
+            payload=payload,
         )
 
     ts = now_ms()
@@ -386,6 +404,110 @@ def _dispatch_config_text(conn: sqlite3.Connection, node: sqlite3.Row) -> dict[s
     return {"status": "working", "error": None}
 
 
+_AUDIO_CUE_RE = re.compile(
+    r"(?:声音|音色|嗓音|女声|男声|童声|口音|语调|语速|旁白|配音|台词|说话|音乐|配乐|BGM|背景音|环境音|音效|voice|vocal|tone|timbre|accent|music|bgm|sound|audio|sfx|dialogue|narrator)",
+    re.IGNORECASE,
+)
+
+
+_STRUCTURED_KEY_RE = re.compile(
+    r'^(?:[-*•]\s*)?["\']?[a-zA-Z][a-zA-Z0-9_-]{1,32}["\']?\s*[:=]\s*'
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _truncate_at_boundary(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    for sep in ("。", "；", ". ", "; ", " "):
+        idx = cut.rfind(sep)
+        if idx >= max_len // 2:
+            return cut[: idx + (1 if sep in ("。", "；") else 0)].rstrip(" ,;；，")
+    return cut.rstrip(" ,;；，")
+
+
+def _is_english_dominant(text: str) -> bool:
+    return bool(text) and bool(_LATIN_RE.search(text)) and not bool(_CJK_RE.search(text))
+
+
+def extract_audio_cues(prev_prompt: str, max_len: int = 480) -> str:
+    """Extract only voice/audio/BGM segments from the preceding video prompt without cutting mid-word."""
+    raw = (prev_prompt or "").strip()
+    if not raw:
+        return ""
+    parts = [p.strip() for p in re.split(r"[\n。；;，]+", raw) if p.strip()]
+    picked: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        if not _AUDIO_CUE_RE.search(p):
+            continue
+        cleaned = _STRUCTURED_KEY_RE.sub("", p).strip(" \"'`")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            picked.append(cleaned)
+    if not picked:
+        return ""
+    joiner = "; " if _is_english_dominant(raw) else "；"
+    out = ""
+    for seg in picked:
+        cand = f"{out}{joiner}{seg}" if out else seg
+        if len(cand) <= max_len:
+            out = cand
+        elif not out:
+            out = _truncate_at_boundary(seg, max_len)
+            break
+        else:
+            break
+    return out
+
+
+def collect_video_source_prompt(conn: sqlite3.Connection, video_node: sqlite3.Row) -> str:
+    direct = (video_node["prompt"] or "").strip()
+    if direct:
+        return direct
+    ups = collect_inputs(conn, video_node)
+    parts: list[str] = []
+    for u in ups:
+        if u["type"] in ("text", "sticky-note", "config"):
+            txt = (u["prompt"] or u["content"] or "").strip()
+            if txt:
+                parts.append(txt)
+    return "\n".join(parts).strip()
+
+
+def build_video_relay_effective_prompt(own_prompt: str, prev_video_prompt: str = "") -> str:
+    own = (own_prompt or "").strip()
+    audio_cues = extract_audio_cues(prev_video_prompt)
+    use_en = _is_english_dominant(own or prev_video_prompt)
+    if use_en:
+        audio_clause = (
+            f"Audio continuity: {audio_cues}. "
+            if audio_cues and audio_cues not in own
+            else ""
+        )
+        if own:
+            sep = "" if own.endswith((".", "!", "?", "。", "！", "？")) else "."
+            return (
+                f"Continue seamlessly from the reference last frame: {own}{sep} "
+                f"{audio_clause}Maintain consistent character appearance, voice timbre, lighting, style, and ambient sound without abrupt cuts."
+            )
+        return (
+            f"Continue seamlessly from the reference last frame, preserving composition, character appearance, lighting, and scene. "
+            f"{audio_clause}Evolve subtle motion and camera movement naturally without repeating completed actions or abrupt cuts."
+        )
+    audio_clause = f"声音延续：{audio_cues}。" if audio_cues and audio_cues not in own else ""
+    if own:
+        sep = "" if own.endswith(("。", "！", "？", ".", "!", "?")) else "。"
+        return f"紧接参考图（原视频尾帧）画面自然续接：{own}{sep}{audio_clause}保持人物外观、声音音色、画风、光影与环境音效连贯一致。"
+    return (
+        f"紧接参考图（原视频尾帧）的画面构图、人物外观、声音音色、光影色调与场景，{audio_clause}"
+        "顺畅自然地延续当前状态并继续演绎后续细微动作与镜头运动，"
+        "保持画面与声音连贯、节奏自然，不要重复前段已完成的动作，也不要突兀跳切。"
+    )
+
+
 def dispatch_video_relay(
     conn: sqlite3.Connection,
     node: sqlite3.Row,
@@ -393,13 +515,8 @@ def dispatch_video_relay(
     last_frame_path: str,
 ) -> dict[str, Any]:
     own = (node["prompt"] or node["content"] or "").strip()
-    if own:
-        relay_prompt = f"紧接参考图（原视频尾帧）画面自然续接：{own}。保持人物外观、画风、光影与场景连贯一致。"
-    else:
-        relay_prompt = (
-            "紧接参考图（原视频尾帧）的画面构图、人物外观、光影色调与场景，顺畅自然地延续当前状态并继续演绎后续细微动作与镜头运动，"
-            "保持画面连贯、节奏自然，不要重复前段已完成的动作，也不要突兀跳切。"
-        )
+    prev_prompt = collect_video_source_prompt(conn, video_node)
+    relay_prompt = build_video_relay_effective_prompt(own, prev_prompt)
     eff_ratio = (
         node["gen_ratio"]
         if node["gen_ratio"] and node["gen_ratio"] != "auto"
@@ -470,13 +587,17 @@ def dispatch_prompt_reverse(
 async def generate_image(args: dict[str, Any]) -> dict[str, Any]:
     node_id = req_str(args, "nodeId", min_len=1)
     engine = opt_str(args, "engine")
+    mask_mode = opt_str(args, "maskMode")
 
     def _run() -> dict[str, Any]:
         with db_transaction() as conn:
             node = get_node_row(conn, node_id)
             if not node:
                 return {"status": "failed", "error": "节点不存在"}
-            return _dispatch_image(conn, node, explicit_engine=engine)
+            target = fork_sibling_for_regen(conn, node)
+            if target["id"] != node["id"]:
+                _copy_node_engine(node["id"], target["id"])
+            return _dispatch_image(conn, target, explicit_engine=engine, mask_mode=mask_mode)
 
     return await asyncio.to_thread(_run)
 
@@ -491,9 +612,12 @@ async def generate_video(args: dict[str, Any]) -> dict[str, Any]:
             node = get_node_row(conn, node_id)
             if not node:
                 return {"status": "failed", "error": "节点不存在"}
+            target = fork_sibling_for_regen(conn, node)
+            if target["id"] != node["id"]:
+                _copy_node_engine(node["id"], target["id"])
             return _dispatch_video(
                 conn,
-                node,
+                target,
                 duration_override=int(dur) if isinstance(dur, (int, float)) else None,
                 explicit_engine=engine,
             )
@@ -510,7 +634,10 @@ async def generate_audio(args: dict[str, Any]) -> dict[str, Any]:
             node = get_node_row(conn, node_id)
             if not node:
                 return {"status": "failed", "error": "节点不存在"}
-            return _dispatch_audio(conn, node, explicit_engine=engine)
+            target = fork_sibling_for_regen(conn, node)
+            if target["id"] != node["id"]:
+                _copy_node_engine(node["id"], target["id"])
+            return _dispatch_audio(conn, target, explicit_engine=engine)
 
     return await asyncio.to_thread(_run)
 
@@ -518,6 +645,7 @@ async def generate_audio(args: dict[str, Any]) -> dict[str, Any]:
 async def run_config_node(args: dict[str, Any]) -> dict[str, Any]:
     node_id = req_str(args, "nodeId", min_len=1)
     engine = opt_str(args, "engine")
+    mask_mode = opt_str(args, "maskMode")
 
     def _run() -> dict[str, Any]:
         with db_transaction() as conn:
@@ -526,7 +654,7 @@ async def run_config_node(args: dict[str, Any]) -> dict[str, Any]:
                 return {"status": "failed", "error": "节点不存在"}
             mode = node["gen_mode"] or "image"
             if mode == "image":
-                return _dispatch_image(conn, node, explicit_engine=engine)
+                return _dispatch_image(conn, node, explicit_engine=engine, mask_mode=mask_mode)
             if mode == "video":
                 return _dispatch_video(conn, node, explicit_engine=engine)
             if mode == "audio":
@@ -544,11 +672,21 @@ async def enqueue_generation(args: dict[str, Any]) -> dict[str, Any]:
             node = get_node_row(conn, node_id)
             if not node:
                 raise RuntimeError("enqueueGeneration: node not found")
+            if node["type"] in TOOL_TYPES:
+                raise ValidationError("工具节点不进生成队列，请在节点上点运行")
             if node["gen_status"] in ("queued", "working"):
                 return {"ok": True, "queued": True}
+            target = fork_sibling_for_regen(conn, node)
+            if target["id"] != node["id"]:
+                _copy_node_engine(node["id"], target["id"])
             conn.execute(
-                "UPDATE canvas_nodes SET gen_status='queued', gen_error=NULL, status='loading', updated_at=? WHERE id=?",
-                (now_ms(), node_id),
+                """
+                UPDATE canvas_nodes SET
+                    gen_status='queued', gen_error=NULL, gen_task_id=NULL,
+                    gen_claim_token=NULL, gen_started_at=NULL, status='loading', updated_at=?
+                WHERE id=?
+                """,
+                (now_ms(), target["id"]),
             )
             return {"ok": True, "queued": True}
 
@@ -579,7 +717,7 @@ async def list_generation_requests(args: dict[str, Any]) -> dict[str, Any]:
                     SELECT n.*, p.name AS project_name
                     FROM canvas_nodes n
                     LEFT JOIN projects p ON p.id = n.project_id
-                    WHERE n.project_id = ? AND n.gen_status IN ('queued', 'working', 'failed')
+                    WHERE n.project_id = ? AND n.gen_status IN ('queued', 'working')
                     ORDER BY n.updated_at DESC
                     """,
                     (project_id,),
@@ -590,7 +728,7 @@ async def list_generation_requests(args: dict[str, Any]) -> dict[str, Any]:
                     SELECT n.*, p.name AS project_name
                     FROM canvas_nodes n
                     LEFT JOIN projects p ON p.id = n.project_id
-                    WHERE n.gen_status IN ('queued', 'working', 'failed')
+                    WHERE n.gen_status IN ('queued', 'working')
                     ORDER BY n.updated_at DESC
                     """
                 ).fetchall()
@@ -608,8 +746,10 @@ async def list_generation_requests(args: dict[str, Any]) -> dict[str, Any]:
                         "type": r["type"],
                         "genKind": r["gen_kind"],
                         "genEngine": _resolve_gen_engine(r, node_engines),
+                        "genRatio": r["gen_ratio"],
+                        "genSize": r["gen_size"],
                         "genDuration": r["gen_duration"],
-                        "prompt": r["prompt"],
+                        "prompt": (r["prompt"] or r["content"] or "").strip(),
                         "genStatus": r["gen_status"],
                         "genError": r["gen_error"],
                         "genStartedAt": iso_from_ms(r["gen_started_at"]),
@@ -625,20 +765,26 @@ async def process_queue(args: dict[str, Any]) -> dict[str, Any]:
     project_id = opt_str(args, "projectId")
 
     def _run() -> dict[str, Any]:
+        from ..workflows import is_workflow_polling
+
         dispatched = 0
+        recovered = 0
         with db_transaction() as conn:
-            # Orphan sweep: working nodes without gen_task_id older than 20 minutes
             cutoff = now_ms() - 20 * 60 * 1000
             stale = conn.execute(
                 """
-                SELECT id FROM canvas_nodes
-                WHERE gen_status = 'working' AND gen_task_id IS NULL
+                SELECT id, type FROM canvas_nodes
+                WHERE gen_status = 'working'
                   AND gen_started_at IS NOT NULL AND gen_started_at < ?
                 """,
                 (cutoff,),
             ).fetchall()
             for s in stale:
+                if s["type"] == "workflow" and is_workflow_polling(s["id"]):
+                    continue
+                cancel_node_bridge_jobs(conn, s["id"])
                 mark_node_failed(conn, s["id"], "任务长时间无响应，已自动结束")
+                recovered += 1
 
             if project_id:
                 queued = conn.execute(
@@ -668,7 +814,27 @@ async def process_queue(args: dict[str, Any]) -> dict[str, Any]:
                     else:
                         _dispatch_image(conn, node)
                 dispatched += 1
-        return {"ok": True, "dispatched": dispatched}
+
+            if project_id:
+                remaining = conn.execute(
+                    "SELECT COUNT(*) AS c FROM canvas_nodes WHERE project_id = ? AND gen_status = 'queued'",
+                    (project_id,),
+                ).fetchone()["c"]
+            else:
+                remaining = conn.execute(
+                    "SELECT COUNT(*) AS c FROM canvas_nodes WHERE gen_status = 'queued'"
+                ).fetchone()["c"]
+
+        return {
+            "ok": True,
+            "dispatched": dispatched,
+            "processed": dispatched,
+            "recovered": recovered,
+            "mirrored": 0,
+            "pendingMirrors": 0,
+            "remaining": int(remaining),
+            "framesRepaired": 0,
+        }
 
     return await asyncio.to_thread(_run)
 

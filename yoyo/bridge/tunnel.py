@@ -123,6 +123,66 @@ def build_config_yml(
     )
 
 
+_BRIDGE_SVC_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost):3737/?$", re.IGNORECASE)
+
+
+def validate_cloudflared_ingress(yml_text: str) -> dict[str, Any]:
+    """Strictly parse and validate cloudflared ingress rules (only ^/bridge/.* -> 3737 + 404)."""
+    in_ingress = False
+    rules: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for raw in yml_text.splitlines():
+        no_comment = raw.split("#", 1)[0].rstrip()
+        stripped = no_comment.strip()
+        if not stripped:
+            continue
+        if re.match(r"^ingress\s*:", stripped):
+            in_ingress = True
+            continue
+        if in_ingress and not no_comment[0].isspace() and not stripped.startswith("-"):
+            break
+        if not in_ingress:
+            continue
+        if stripped.startswith("-"):
+            if cur:
+                rules.append(cur)
+            cur = {}
+            rest = stripped[1:].strip()
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                cur[k.strip()] = v.strip().strip("'\"")
+        elif ":" in stripped:
+            k, v = stripped.split(":", 1)
+            cur[k.strip()] = v.strip().strip("'\"")
+    if cur:
+        rules.append(cur)
+
+    if not rules:
+        return {"ingressOk": False, "hostname": "", "reason": "config.yml 缺少 ingress 规则"}
+
+    last_rule = rules[-1]
+    has_404 = last_rule.get("service", "").strip() == "http_status:404"
+    if not has_404:
+        return {"ingressOk": False, "hostname": "", "reason": "ingress 最后一条规则必须是 http_status:404"}
+
+    bridge_rule = None
+    for r in rules[:-1]:
+        svc = r.get("service", "").strip()
+        path = r.get("path", "").strip()
+        if not _BRIDGE_SVC_RE.fullmatch(svc) or path not in ("^/bridge/.*", "/bridge/*"):
+            return {
+                "ingressOk": False,
+                "hostname": "",
+                "reason": "检测到指向非 3737 端口或非 ^/bridge/.* 路径的规则，已拒绝以防暴露 ComfyUI",
+            }
+        bridge_rule = r
+
+    if not bridge_rule:
+        return {"ingressOk": False, "hostname": "", "reason": "缺少 path: ^/bridge/.* -> http://localhost:3737 规则"}
+
+    return {"ingressOk": True, "hostname": bridge_rule.get("hostname", ""), "reason": None}
+
+
 def parse_service_state(out: str) -> str:
     if re.search(r"STATE\s*:\s*\d+\s+RUNNING", out, re.IGNORECASE):
         return "running"
@@ -288,6 +348,7 @@ class TunnelWizard:
         self._child: subprocess.Popen[str] | None = None
         self._child_log: list[str] = []
         self._log_lock = threading.Lock()
+        self._proc_lock = threading.RLock()
         self._manual_stop = False
         self._restart_attempt = 0
         self._last_start_run_at = 0
@@ -384,15 +445,8 @@ class TunnelWizard:
         return bool(tid and (self.cf_dir() / f"{tid}.json").is_file())
 
     def _is_ingress_safe(self, yml_text: str) -> bool:
-        """Safety floor: config.yml must route /bridge/ -> 3737, end with 404, and expose no other port."""
-        has_bridge_3737 = ("/bridge/" in yml_text) and ("3737" in yml_text)
-        has_404 = "http_status:404" in yml_text
-        # Forbid exposing ComfyUI 8188 or catch-all localhost services
-        other_services = re.findall(r"service\s*:\s*([^\s#]+)", yml_text)
-        unsafe = any(
-            ("3737" not in s and "http_status:404" not in s) for s in other_services
-        )
-        return has_bridge_3737 and has_404 and not unsafe
+        """Safety floor: config.yml must route ^/bridge/.* -> localhost:3737, end with 404, and expose no other port."""
+        return bool(validate_cloudflared_ingress(yml_text).get("ingressOk"))
 
     async def detect_installed(self) -> dict[str, Any]:
         r = await exec_cmd("cloudflared", ["--version"], timeout_sec=10.0)
@@ -1439,40 +1493,41 @@ class TunnelWizard:
         return True
 
     def start_run(self, hostname: str | None = None) -> str:
-        self._manual_stop = False
-        if self.child_running():
-            return "隧道已在由本页托管运行中"
-        h = hostname or self.saved_hostname()
-        tname = self.tunnel_name(h)
-        cfg_path = self.cf_config_path()
-        if cfg_path.is_file():
-            text = cfg_path.read_text(encoding="utf-8", errors="ignore")
-            if not self._is_ingress_safe(text):
-                raise RuntimeError("拒绝启动隧道：config.yml 安全校验未通过（仅允许暴露 ^/bridge/.* -> 3737）")
-            args = ["tunnel", "--config", str(cfg_path), "run", tname]
-        else:
-            raise RuntimeError("尚未生成 config.yml，请先在配置向导生成安全配置")
+        with self._proc_lock:
+            self._manual_stop = False
+            if self.child_running():
+                return "隧道已在由本页托管运行中"
+            h = hostname or self.saved_hostname()
+            tname = self.tunnel_name(h)
+            cfg_path = self.cf_config_path()
+            if cfg_path.is_file():
+                text = cfg_path.read_text(encoding="utf-8", errors="ignore")
+                if not self._is_ingress_safe(text):
+                    raise RuntimeError("拒绝启动隧道：config.yml 安全校验未通过（仅允许暴露 ^/bridge/.* -> 3737）")
+                args = ["tunnel", "--config", str(cfg_path), "run", tname]
+            else:
+                raise RuntimeError("尚未生成 config.yml，请先在配置向导生成安全配置")
 
-        exe = resolve_win_bin("cloudflared")
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-        try:
-            child = subprocess.Popen(
-                [exe, *args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
-        except Exception as exc:
-            raise RuntimeError(f"拉起隧道失败：{exc}") from exc
+            exe = resolve_win_bin("cloudflared")
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            try:
+                child = subprocess.Popen(
+                    [exe, *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                raise RuntimeError(f"拉起隧道失败：{exc}") from exc
 
-        self._child = child
-        with self._log_lock:
-            self._child_log = []
-        self._last_start_run_at = now_ms()
-        started_at = self._last_start_run_at
+            self._child = child
+            with self._log_lock:
+                self._child_log = []
+            self._last_start_run_at = now_ms()
+            started_at = self._last_start_run_at
 
         def _reader() -> None:
             try:
@@ -1483,21 +1538,23 @@ class TunnelWizard:
                 pass
             code = child.wait()
             self._append_log(f"[cloudflared 已退出，code={code}]")
-            if self._child is child:
-                self._child = None
-            if self._manual_stop or not self.has_local_config(h):
-                return
-            if (now_ms() - started_at) > 30_000:
-                self._restart_attempt = 0
-            delay_sec = min(30.0, 5.0 * (2 ** self._restart_attempt))
-            self._restart_attempt = min(self._restart_attempt + 1, 3)
+            with self._proc_lock:
+                if self._child is child:
+                    self._child = None
+                if self._manual_stop or not self.has_local_config(h):
+                    return
+                if (now_ms() - started_at) > 30_000:
+                    self._restart_attempt = 0
+                delay_sec = min(30.0, 5.0 * (2 ** self._restart_attempt))
+                self._restart_attempt = min(self._restart_attempt + 1, 3)
             self._append_log(f"[将在 {int(delay_sec)} 秒后自动重连]")
             time.sleep(delay_sec)
-            if not self._manual_stop and not self.child_running():
-                try:
-                    self.start_run(h)
-                except Exception:
-                    pass
+            with self._proc_lock:
+                if not self._manual_stop and not self.child_running():
+                    try:
+                        self.start_run(h)
+                    except Exception:
+                        pass
 
         threading.Thread(target=_reader, daemon=True).start()
         return "隧道已拉起（本页托管），稍等几秒后看上方运行状态"

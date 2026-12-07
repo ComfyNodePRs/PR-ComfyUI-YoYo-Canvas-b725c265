@@ -56,12 +56,12 @@ export function parseWorkflowContent(raw: string): WorkflowNodeContent {
 }
 
 export function matchesPortKind(node: CanvasNode, kind: WorkflowPort["kind"]): boolean {
-  if (kind === "image") return node.type === "image" || node.type === "image-mask";
+  if (kind === "image") return node.type === "image" || node.type === "image-mask" || node.type === "video-relay";
   if (kind === "video") return node.type === "video";
   if (kind === "audio") return node.type === "audio" || node.type === "video";
-  if (kind === "media") return node.type === "video" || node.type === "audio" || node.type === "image";
+  if (kind === "media") return node.type === "video" || node.type === "audio" || node.type === "image" || node.type === "video-relay";
   if (kind === "select") return false;
-  return node.type === "text" || node.type === "sticky-note";
+  return node.type === "text" || node.type === "sticky-note" || node.type === "video-relay";
 }
 
 function portAutoPriority(port: WorkflowPort, inp: CanvasNode): number {
@@ -72,6 +72,15 @@ function portAutoPriority(port: WorkflowPort, inp: CanvasNode): number {
     if (role === "lyrics") return 2;
     if (role === "negative_prompt") return 3;
     return 10;
+  }
+  if (inp.type === "video-relay") {
+    if (role === "first_frame") return 1;
+    if (role === "reference_image") return 2;
+    if (port.kind === "image") return 3;
+    if (port.kind === "media") return 4;
+    if (role === "prompt") return 5;
+    if (port.kind === "text") return 6;
+    return 20;
   }
   if (inp.type === "image" || inp.type === "image-mask") {
     if (inp.type === "image-mask" && role === "mask") return 1;
@@ -109,6 +118,46 @@ export function computeAutoBindings(
 
   const alreadyBound = new Set(Object.values(bindings));
   for (const inp of inputs) {
+    if (inp.type === "video-relay") {
+      // A video-relay node provides BOTH a last-frame image and a relay prompt:
+      // bind up to 1 image/media port and 1 text port on the same workflow.
+      const boundMedia = wf.ports.some(
+        (p) => (p.kind === "image" || p.kind === "media") && bindings[portKeyOf(p)] === inp.id,
+      );
+      const boundText = wf.ports.some(
+        (p) => p.kind === "text" && bindings[portKeyOf(p)] === inp.id,
+      );
+      if (!boundMedia) {
+        const imgTarget = wf.ports
+          .filter((p) => {
+            const pk = portKeyOf(p);
+            return !bindings[pk] && !bindings[p.name] && (p.kind === "image" || p.kind === "media");
+          })
+          .sort((a, b) => portAutoPriority(a, inp) - portAutoPriority(b, inp))[0];
+        if (imgTarget) {
+          bindings[portKeyOf(imgTarget)] = inp.id;
+          changed = true;
+        }
+      }
+      if (!boundText) {
+        const txtTarget = wf.ports
+          .filter((p) => {
+            const pk = portKeyOf(p);
+            return (
+              !bindings[pk] &&
+              !bindings[p.name] &&
+              p.kind === "text" &&
+              p.role !== "system_prompt"
+            );
+          })
+          .sort((a, b) => portAutoPriority(a, inp) - portAutoPriority(b, inp))[0];
+        if (txtTarget) {
+          bindings[portKeyOf(txtTarget)] = inp.id;
+          changed = true;
+        }
+      }
+      continue;
+    }
     if (alreadyBound.has(inp.id)) continue;
     const candidates = wf.ports
       .filter((p) => {

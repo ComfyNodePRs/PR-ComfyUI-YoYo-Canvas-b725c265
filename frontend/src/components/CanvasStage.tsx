@@ -189,29 +189,39 @@ export function CanvasStage(props: {
             />
           ) : null}
         </svg>
-        {renderNodes.map((node) => (
-          <NodeCard
-            key={node.id}
-            node={node}
-            inputs={inputsByNodeId.get(node.id) ?? NO_INPUTS}
-            selected={selectedIds.has(node.id)}
-            hovered={hoveredId === node.id}
-            flashing={flashId === node.id}
-            connectTarget={connectTargetId === node.id || tapConnectNodeId === node.id}
-            showHandles={Boolean(connecting)}
-            generating={directGenId === node.id}
-            feedback={runFeedback[node.id]}
-            showMediaInfo={showMediaInfo}
-            onLiveResize={handleLiveResize}
-            onResizeCommit={scheduleSave}
-            onPreview={openNodePreview}
-            onPatchNode={updateNode}
-            onGenerateNode={runGeneration}
-            onStopNode={stopGeneration}
-            onRunToolNode={runTool}
-            onOpenComposer={openComposer}
-          />
-        ))}
+        {(() => {
+          const relayToWorkflowIds = new Set<string>();
+          for (const rn of renderNodes) {
+            if (rn.type !== "workflow") continue;
+            for (const inp of inputsByNodeId.get(rn.id) ?? NO_INPUTS) {
+              if (inp.type === "video-relay") relayToWorkflowIds.add(inp.id);
+            }
+          }
+          return renderNodes.map((node) => (
+            <NodeCard
+              key={node.id}
+              node={node}
+              inputs={inputsByNodeId.get(node.id) ?? NO_INPUTS}
+              selected={selectedIds.has(node.id)}
+              hovered={hoveredId === node.id}
+              flashing={flashId === node.id}
+              connectTarget={connectTargetId === node.id || tapConnectNodeId === node.id}
+              showHandles={Boolean(connecting)}
+              generating={directGenId === node.id}
+              feedback={runFeedback[node.id]}
+              hasWorkflowOutput={relayToWorkflowIds.has(node.id)}
+              showMediaInfo={showMediaInfo}
+              onLiveResize={handleLiveResize}
+              onResizeCommit={scheduleSave}
+              onPreview={openNodePreview}
+              onPatchNode={updateNode}
+              onGenerateNode={runGeneration}
+              onStopNode={stopGeneration}
+              onRunToolNode={runTool}
+              onOpenComposer={openComposer}
+            />
+          ));
+        })()}
         {multiBounds ? (
           <div
             className="pointer-events-none absolute z-[5] rounded-2xl"
