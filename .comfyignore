@@ -1,0 +1,8 @@
+tests/
+.github/
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+frontend/node_modules/
+PROGRESS.md
